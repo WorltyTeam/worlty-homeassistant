@@ -34,6 +34,9 @@ from .const import (
     CONF_TLS_TARGET_ID,
     DOMAIN,
     LOCAL_API_SCOPES,
+    LOCAL_FAILED_PRECONDITION,
+    LOCAL_PERMISSION_DENIED,
+    LOCAL_RESNAPSHOT_REQUIRED,
 )
 from .core_state import CoreStateError, restore_stored_state
 from .device_sync import DeviceSyncReceiver
@@ -57,6 +60,7 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 ModelListener = Callable[[WorltyModelChange], None]
 _STORE_VERSION = 1
+_DEVICE_TRANSFER_TIMEOUT = 30.0
 
 
 class WorltyRuntime:
@@ -569,6 +573,8 @@ class WorltyRuntime:
                     )
                 stage = "device_sync"
                 await self._async_full_device_sync()
+                if self._device_subscription_error is not None:
+                    raise self._device_subscription_error
                 self._set_connected(self._device_sync_ready)
                 if (
                     self._first_connection is not None
@@ -600,6 +606,8 @@ class WorltyRuntime:
             except asyncio.CancelledError:
                 raise
             except WorltyAuthenticationError as err:
+                if stage == "stream" and err is self._device_subscription_error:
+                    stage = "device_sync"
                 self._record_connection_failure(
                     self._client.connection_diagnostics()["stage"]
                     if stage == "tls_wss" and self._client is not None
@@ -683,8 +691,13 @@ class WorltyRuntime:
         try:
             try:
                 await client.async_subscribe_device(self._device_subscription_rid)
-            except WorltyRequestError:
-                await self._async_device_resync()
+            except WorltyRequestError as err:
+                if err.code in {"not_authorized", str(LOCAL_PERMISSION_DENIED)}:
+                    raise WorltyAuthenticationError(
+                        "Device observation authorization was rejected"
+                    ) from err
+                if not self._device_sync_ready:
+                    await self._async_device_resync()
             subscribed = True
         finally:
             if not subscribed:
@@ -696,6 +709,7 @@ class WorltyRuntime:
         client = self._client
         if (
             self._device_resync_used
+            or self._device_sync_ready
             or client is None
             or not client.connected
             or self._stop.is_set()
@@ -714,15 +728,28 @@ class WorltyRuntime:
                 await client.async_query_device(query_rid)
                 if not self._device_sync_ready:
                     raise WorltyRequestError("invalid_device_transfer", query_rid)
-            except (WorltyRequestError, WorltyConnectionError) as err:
+            except (
+                WorltyRequestError,
+                WorltyConnectionError,
+                WorltyAuthenticationError,
+            ) as err:
                 if (
                     self._client is client
                     and self._device_subscription_rid == subscription_rid
                     and self._device_reconnect is reconnect
+                    and self._device_query_rid == query_rid
                     and not self._device_sync_ready
                     and not self._stop.is_set()
                 ):
                     self._record_connection_failure("device_sync", err)
+                    if isinstance(err, WorltyAuthenticationError) or (
+                        isinstance(err, WorltyRequestError)
+                        and err.code in {"not_authorized", str(LOCAL_PERMISSION_DENIED)}
+                    ):
+                        self._device_subscription_rid = None
+                        self._device_subscription_error = WorltyAuthenticationError(
+                            "Device observation authorization was rejected"
+                        )
                     _LOGGER.warning(
                         "Device resync failed; reconnecting authenticated channel: %s",
                         type(err).__name__,
@@ -733,7 +760,6 @@ class WorltyRuntime:
         finally:
             if (
                 self._client is client
-                and self._device_subscription_rid == subscription_rid
                 and self._device_reconnect is reconnect
                 and self._device_query_rid == query_rid
             ):
@@ -746,6 +772,23 @@ class WorltyRuntime:
             self._device_transfer_timeout.cancel()
             self._device_transfer_timeout = None
         self._device_transfer_token = None
+
+    def _arm_device_transfer_timeout(self) -> None:
+        """Bound an interrupted automatic transfer without replacing its RID."""
+        if (
+            self._device_sync_completed
+            and self._device_query_rid is None
+            and self._device_transfer_timeout is None
+        ):
+            token = self._device_transfer_token = object()
+            self._device_transfer_timeout = asyncio.get_running_loop().call_later(
+                _DEVICE_TRANSFER_TIMEOUT,
+                self._expire_device_transfer,
+                self._client,
+                self._device_subscription_rid,
+                self._device_reconnect,
+                token,
+            )
 
     def _expire_device_transfer(
         self,
@@ -764,13 +807,19 @@ class WorltyRuntime:
             or self._stop.is_set()
         ):
             return
+        self._record_connection_failure("device_sync", WorltyRequestError("timeout"))
+        self._recover_device_transfer()
+
+    def _recover_device_transfer(self) -> None:
+        """Invalidate an incomplete transfer and let its owner recover once."""
         self._cancel_device_transfer_timeout()
         self._device_sync.abort()
         self._device_sync_ready = False
         self._set_connected(False)
-        self._record_connection_failure("device_sync", WorltyRequestError("timeout"))
+        if self._device_query_rid is not None or self._stop.is_set():
+            return
         if self._device_resync_used:
-            reconnect.set()
+            self._device_reconnect.set()
         elif self._device_resync_task is None or self._device_resync_task.done():
             self._device_resync_task = self._create_owned_task(
                 self._async_device_resync(), f"{DOMAIN}-device-resync"
@@ -783,14 +832,22 @@ class WorltyRuntime:
                 self._device_subscription_rid is not None
                 and message.get("request_id") == self._device_subscription_rid
             ):
+                code = message.get("code")
+                retryable = message.get("retryable")
+                resnapshot = type(code) is int and code == LOCAL_RESNAPSHOT_REQUIRED
+                if resnapshot and self._device_query_rid is None:
+                    self._device_sync.abort()
+                    self._device_sync_ready = False
+                    self._set_connected(False)
+                    self._arm_device_transfer_timeout()
                 previous = self._last_connection_error
                 previous_stage = self._last_connection_error_stage
                 self._record_connection_failure(
                     "device_sync",
                     WorltyRequestError(str(message.get("code", "local_api_error"))),
                 )
-                if isinstance(message.get("retryable"), bool):
-                    self._last_connection_error["retryable"] = message["retryable"]
+                if isinstance(retryable, bool):
+                    self._last_connection_error["retryable"] = retryable
                 if (
                     previous_stage != "device_sync"
                     or previous != self._last_connection_error
@@ -799,11 +856,12 @@ class WorltyRuntime:
                         "허브의 상태 동기화 중 오류가 발생했습니다 (코드: %s)",
                         self._last_connection_error["code"],
                     )
-                code = message.get("code")
-                retryable = message.get("retryable")
-                if self._device_sync_completed and (
-                    code == "not_authorized" or retryable is True
-                ):
+                if resnapshot:
+                    return True
+                denied = code == "not_authorized" or (
+                    type(code) is int and code == LOCAL_PERMISSION_DENIED
+                )
+                if denied and self._device_sync_completed:
                     self._cancel_device_transfer_timeout()
                     self._device_sync.abort()
                     self._device_sync_ready = False
@@ -813,42 +871,39 @@ class WorltyRuntime:
                     self._device_query_rid = None
                     if self._device_resync_task is not None:
                         self._device_resync_task.cancel()
-                    if code == "not_authorized" and retryable is False:
+                    if retryable is not True:
                         self._device_subscription_error = WorltyAuthenticationError(
                             "Device observation authorization was rejected"
                         )
                     self._device_reconnect.set()
+                elif not denied and (
+                    retryable is True
+                    or (
+                        self._device_sync_completed
+                        and type(code) is int
+                        and code == LOCAL_FAILED_PRECONDITION
+                    )
+                ):
+                    self._arm_device_transfer_timeout()
+                    return True
             return None
         if message.get("t") != "platform_update":
             return None
         if message.get("contract") == "PadDeviceSyncPage":
             expected = self._device_query_rid or self._device_subscription_rid
-            if message.get("rid") != expected:
+            if expected is None or message.get("rid") != expected:
                 return None
-            was_ready = self._device_sync_ready
             try:
-                if not was_ready and (
+                if not self._device_sync_ready and (
                     not isinstance(message["payload"], dict)
                     or message["payload"].get("sm") != 1
                 ):
                     raise ValueError("Device epoch requires a full baseline")
                 change = self._device_sync.accept(message["payload"])
             except (ValueError, TypeError, KeyError) as err:
-                self._cancel_device_transfer_timeout()
-                self._device_sync_ready = False
-                self._set_connected(False)
                 self._record_connection_failure("device_sync", err)
-                if (
-                    was_ready
-                    and not self._device_resync_used
-                    and (
-                        self._device_resync_task is None
-                        or self._device_resync_task.done()
-                    )
-                ):
-                    self._device_resync_task = self._create_owned_task(
-                        self._async_device_resync(), f"{DOMAIN}-device-resync"
-                    )
+                if self._device_sync_completed:
+                    self._recover_device_transfer()
                 raise
             if change is not None:
                 self._cancel_device_transfer_timeout()
@@ -868,20 +923,7 @@ class WorltyRuntime:
                 ):
                     self._set_connected(True)
                 return True
-            if (
-                was_ready
-                and self._device_query_rid is None
-                and self._device_transfer_timeout is None
-            ):
-                token = self._device_transfer_token = object()
-                self._device_transfer_timeout = asyncio.get_running_loop().call_later(
-                    30.0,
-                    self._expire_device_transfer,
-                    self._client,
-                    self._device_subscription_rid,
-                    self._device_reconnect,
-                    token,
-                )
+            self._arm_device_transfer_timeout()
             return False
         if message.get("contract") == "PadDeviceControlResult":
             result = message.get("payload")
@@ -918,6 +960,7 @@ class WorltyRuntime:
                 or change.removed
                 or change.retyped
                 or change.deactivated
+                or change.reparented
                 or any(
                     (resource := self.model.entities.get(resource_id)) is not None
                     and resource.entity_type == 7
@@ -1078,10 +1121,12 @@ class WorltyRuntime:
         *,
         full: bool = False,
     ) -> None:
-        """Remove obsolete registry entities against the fully committed model."""
+        """Remove obsolete entities and reconcile retained device associations."""
         # Defer removal beyond the receive callback even with HA eager tasks.
         await asyncio.sleep(0)
-        resource_ids = change.removed | change.retyped | change.deactivated
+        resource_ids = (
+            change.removed | change.retyped | change.deactivated | change.reparented
+        )
         # Input fields can disappear or change platform while their parent remains tp=7.
         # Disabled HA entities have no listeners, so also reconcile the registry
         # directly.
@@ -1103,6 +1148,7 @@ class WorltyRuntime:
             if entry.platform == DOMAIN
         )
         prefix = f"{pad_id}:"
+        former_devices = set()
         for entry in owned_entries:
             if not entry.unique_id.startswith(prefix):
                 continue
@@ -1137,6 +1183,73 @@ class WorltyRuntime:
             )
             if platform != entry.entity_id.partition(".")[0]:
                 entity_registry.async_remove(entry.entity_id)
+            elif resource is not None and (full or resource_id in change.reparented):
+                former = self._reparent_registry_entity(entry, resource)
+                if former is not None:
+                    former_devices.add(former)
+        if former_devices:
+            await self._async_prune_removed_devices(frozenset(former_devices))
+
+    def _reparent_registry_entity(
+        self, entry: er.RegistryEntry, resource: WorltyResource
+    ) -> str | None:
+        """Reassociate an existing entity with a Device owned by this hub."""
+        metadata = self.model.devices.get(resource.device_id)
+        if metadata is None:
+            return None
+        pad_id = str(self.entry.data[CONF_DEVICE_ID])
+        owner = self.entry.entry_id
+        registry = dr.async_get(self.hass)
+        identifier = (DOMAIN, f"{pad_id}:{resource.device_id}")
+        target = registry.async_get_device_by_identifier(identifier, owner)
+        if target is None:
+            source = (
+                metadata.get("source")
+                if isinstance(metadata.get("source"), dict)
+                else {}
+            )
+            hub = registry.async_get_device_by_identifier((DOMAIN, pad_id), owner)
+            target = registry.async_get_or_create(
+                config_entry_id=owner,
+                identifiers={identifier},
+                name=device_display_name(
+                    metadata, resource.device_id, self.hass.config.language
+                ),
+                manufacturer=str(source.get("manufacturer") or "Worlty"),
+                model=str(source.get("model") or "월티 허브"),
+                **(
+                    {"via_device_id": hub.id}
+                    if hub is not None and hub.config_entry_id == owner
+                    else {}
+                ),
+            )
+        if (
+            target.config_entry_id != owner
+            or identifier not in target.identifiers
+            or target.id == entry.device_id
+        ):
+            return None
+        previous = (
+            registry.async_get(entry.device_id) if entry.device_id is not None else None
+        )
+        er.async_get(self.hass).async_update_entity(
+            entry.entity_id, device_id=target.id
+        )
+        if (
+            previous is None
+            or previous.config_entry_id != owner
+            or len(previous.identifiers) != 1
+        ):
+            return None
+        namespace, identifier = next(iter(previous.identifiers))
+        prefix = f"{pad_id}:"
+        if namespace != DOMAIN or not identifier.startswith(prefix):
+            return None
+        previous_id = identifier[len(prefix) :]
+        try:
+            return previous_id if str(UUID(previous_id)) == previous_id else None
+        except ValueError:
+            return None
 
     async def _async_load_state(self) -> None:
         """Preserve inactive stored values without interpreting them or issuing IDs."""

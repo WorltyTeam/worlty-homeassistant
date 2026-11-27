@@ -673,6 +673,17 @@ class DeviceSyncReceiver:
         new_devices = (set() if reset else old_devices) - prepared["devices"][1] | set(
             prepared["devices"][0]
         )
+        # A late Device row can complete a move received in an earlier delta.
+        arrived_parents = new_devices - old_devices
+        reparented = {
+            ident
+            for ident in shared & affected
+            if (resource := resource_at(ident)).device_id
+            and (
+                resource.device_id != old_entities[ident].device_id
+                or resource.device_id in arrived_parents
+            )
+        }
         return prepared, WorltyModelChange(
             added=frozenset(added),
             removed=frozenset(old_ids - new_ids),
@@ -684,6 +695,7 @@ class DeviceSyncReceiver:
             ),
             updated_devices=frozenset(changed_devices & new_devices),
             removed_devices=frozenset(old_devices - new_devices),
+            reparented=frozenset(reparented),
         )
 
     @staticmethod

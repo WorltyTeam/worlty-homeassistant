@@ -28,6 +28,9 @@ LOCAL_SUBPROTOCOL: Final = "worlty.device-api.v1"
 LOCAL_API_PATH: Final = "/local/v1/device-api"
 LOCAL_PAIRING_PATH: Final = "/local/v1/pair"
 LOCAL_MAX_MESSAGE_BYTES: Final = 20 * 1024
+LOCAL_PERMISSION_DENIED: Final = 6
+LOCAL_FAILED_PRECONDITION: Final = 8
+LOCAL_RESNAPSHOT_REQUIRED: Final = 27
 
 PLATFORMS: Final = (
     "binary_sensor",

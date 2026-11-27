@@ -21,8 +21,10 @@ from .const import (
     AUTH_SCOPES,
     EXTERNAL_PLATFORM_ID_HOME_ASSISTANT,
     LOCAL_API_PATH,
+    LOCAL_FAILED_PRECONDITION,
     LOCAL_MAX_MESSAGE_BYTES,
     LOCAL_PAIRING_PATH,
+    LOCAL_RESNAPSHOT_REQUIRED,
     LOCAL_SUBPROTOCOL,
 )
 from .crypto import (
@@ -870,6 +872,14 @@ class WorltyLocalClient:
                 await self._websocket.send_json({"t": "pong", "id": message["id"]})
         elif message.get("t") == "error":
             request_id = message.get("request_id")
+            code = message.get("code")
+            may_continue = message.get("retryable") is True or (
+                type(code) is int
+                and code in {LOCAL_FAILED_PRECONDITION, LOCAL_RESNAPSHOT_REQUIRED}
+            )
+            if may_continue and await self._message_handler(message) is True:
+                # An automatic subscription can continue on the same RID.
+                return
             future = (
                 self._pending.get(request_id) if isinstance(request_id, str) else None
             )
@@ -877,7 +887,7 @@ class WorltyLocalClient:
                 future.set_exception(
                     WorltyRequestError(str(message.get("code", "local_api_error")))
                 )
-            else:
+            elif not may_continue:
                 # Automatic subscriptions can report errors on the same RID after the
                 # initial response.
                 await self._message_handler(message)
