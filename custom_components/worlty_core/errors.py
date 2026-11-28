@@ -15,6 +15,14 @@ class WorltyConnectionError(WorltyError):
     """Local WSS connection failure."""
 
 
+class WorltyRegistrationUnavailableError(WorltyConnectionError):
+    """The hub closed the registration connection before receiving a proposal."""
+
+
+class WorltyApprovalUnconfirmedError(WorltyConnectionError):
+    """The connection ended without a receipt after the proposal was attempted."""
+
+
 class WorltyAuthenticationError(WorltyError):
     """Hub rejection of the local client identity."""
 

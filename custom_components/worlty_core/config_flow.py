@@ -7,6 +7,7 @@ import errno
 import logging
 import re
 import ssl
+from dataclasses import dataclass, replace
 from ipaddress import IPv4Address, ip_address
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,7 @@ from aiohttp import (
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_HOST, CONF_PORT
+from homeassistant.data_entry_flow import section
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
@@ -45,10 +47,12 @@ from .const import (
     V1_MODE_BASIC,
 )
 from .errors import (
+    WorltyApprovalUnconfirmedError,
     WorltyAuthenticationError,
     WorltyConnectionError,
     WorltyIdentityMismatchError,
     WorltyPinMismatchError,
+    WorltyRegistrationUnavailableError,
     WorltyRequestError,
 )
 from .identity import async_get_client_identity
@@ -67,6 +71,9 @@ _DISCOVERY_PROFILE = (
     ("transport", "wss"),
 )
 _DISCOVERY_IPV4_RESET_DELAYS = (1, 2)
+_HUB_SERVICES = ("_worlty-pair._tcp.local.", "_worlty._tcp.local.")
+_MANUAL_HUB_ADDRESS = "manual_address"
+_CONNECTION_DETAILS = "connection_details"
 _REAUTH_TRUST_KEYS = (
     CONF_PROTOCOL,
     CONF_DEVICE_ID,
@@ -87,6 +94,18 @@ _V1_ADDRESS_TRUST_KEYS = (
     CONF_DEVICE_ID,
     "mac_address",
 )
+
+
+@dataclass(frozen=True)
+class _HubCandidate:
+    """Cached connection hint to validate when selected."""
+
+    host: str
+    port: int
+    tls_hostname: str
+    name: str
+    target_id: str = ""
+    fallback_endpoint: tuple[str, int] | None = None
 
 
 async def _ignore_message(message: dict[str, Any]) -> None:
@@ -120,6 +139,14 @@ def _dhcp_hub_id(info: DhcpServiceInfo) -> str:
     }:
         return mac
     return ""
+
+
+def _hub_profile_matches(properties: dict[str, Any]) -> bool:
+    """Identify hub service records by their advertised protocol profile."""
+    return all(
+        _txt_value(properties, key).strip().lower() == expected
+        for key, expected in _DISCOVERY_PROFILE
+    )
 
 
 def _display_name(value: str, fallback: str) -> str:
@@ -203,6 +230,7 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     def __init__(self) -> None:
         """Initialize discovery information and registration state."""
         self._discovery: dict[str, Any] = {}
+        self._hub_choices: dict[str, _HubCandidate] = {}
         self._connection: dict[str, Any] = {}
         self._registration_task: asyncio.Task[dict[str, Any]] | None = None
         self._registration_proof: dict[str, str] | None = None
@@ -281,16 +309,9 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo):
         """Offer advertised pairing and safely update existing device addresses."""
-        if discovery_info.type not in {
-            "_worlty._tcp.local.",
-            "_worlty-pair._tcp.local.",
-        }:
+        if discovery_info.type not in _HUB_SERVICES:
             return self.async_abort(reason="invalid_discovery")
-        profile_matches = all(
-            _txt_value(discovery_info.properties, key).strip().lower() == expected
-            for key, expected in _DISCOVERY_PROFILE
-        )
-        if not profile_matches:
+        if not _hub_profile_matches(discovery_info.properties):
             # Do not reinterpret corrupt, future-format, or failed hub records as
             # classic pads.
             if discovery_info.type == "_worlty-pair._tcp.local." or any(
@@ -550,7 +571,154 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             or user_input is not None
         ):
             return await self.async_step_approval(user_input)
-        return self.async_show_menu(step_id="user", menu_options=["approval", "token"])
+        return self.async_show_menu(step_id="user", menu_options=["hub", "token"])
+
+    def _cached_dhcp(self) -> list[DhcpServiceInfo]:
+        """Return the shared DHCP cache when the integration is loaded."""
+        if "dhcp" not in self.hass.config.components:
+            return []
+        from homeassistant.components.dhcp import async_discovered_service_info
+
+        return async_discovered_service_info(self.hass)
+
+    async def _async_cached_zeroconf_hubs(self) -> dict[str, _HubCandidate]:
+        """Read complete hub records from HA's shared mDNS cache."""
+        if "zeroconf" not in self.hass.config.components:
+            return {}
+        from homeassistant.components import zeroconf
+        from zeroconf import DNSPointer, IPVersion, current_time_millis
+        from zeroconf.asyncio import AsyncServiceInfo
+
+        zc = (await zeroconf.async_get_async_instance(self.hass)).zeroconf
+        now = current_time_millis()
+        hubs = {}
+        for service in _HUB_SERVICES:
+            for record in zc.cache.async_entries_with_name(service):
+                if (
+                    not isinstance(record, DNSPointer)
+                    or record.is_expired(now)
+                    or not record.alias.lower().endswith(f".{service}")
+                ):
+                    continue
+                info = AsyncServiceInfo(service, record.alias)
+                if not info.load_from_cache(zc, now) or not _hub_profile_matches(
+                    info.properties
+                ):
+                    continue
+                addresses = (
+                    info.parsed_scoped_addresses(IPVersion.V4Only)
+                    or info.parsed_scoped_addresses()
+                )
+                if not addresses or not info.server or not info.port:
+                    continue
+                try:
+                    tls_name = normalize_tls_hostname(info.server)
+                except WorltyAuthenticationError:
+                    continue
+                fallback = tls_name.removesuffix(".local")
+                name = _display_name(_txt_value(info.properties, "name"), fallback)
+                hubs.setdefault(
+                    tls_name, _HubCandidate(addresses[0], info.port, tls_name, name)
+                )
+        return hubs
+
+    def _hub_is_registered(self, tls_name: str, target_id: str) -> bool:
+        """Hide registered hubs using their saved hardware identity or TLS name."""
+        return any(
+            entry.data.get(CONF_PROTOCOL, PROTOCOL_V2) == PROTOCOL_V2
+            and (
+                entry.data.get(CONF_TLS_TARGET_ID) == target_id
+                if target_id
+                else entry.data.get(CONF_TLS_HOSTNAME) == tls_name
+            )
+            for entry in self.hass.config_entries.async_entries(DOMAIN)
+        )
+
+    async def _async_find_hub_choices(self) -> dict[str, _HubCandidate]:
+        """Prefer a cached mDNS endpoint or use the DHCP address for the same hub."""
+        mdns = await self._async_cached_zeroconf_hubs()
+        dhcp: dict[str, dict[str, _HubCandidate]] = {}
+        for info in self._cached_dhcp():
+            if not (mac := _dhcp_hub_id(info)):
+                continue
+            try:
+                address = IPv4Address(info.ip)
+            except ValueError:
+                continue
+            if address.is_unspecified or address.is_multicast or address.is_loopback:
+                continue
+            tls_name = _hub_tls_name(mac)
+            dhcp.setdefault(tls_name, {})[mac] = _HubCandidate(
+                str(address), DEFAULT_PORT, tls_name, default_pad_name(mac), mac
+            )
+        hubs = []
+        for tls_name, by_mac in dhcp.items():
+            advertised = mdns.pop(tls_name, None)
+            if advertised and len(by_mac) == 1:
+                leased = next(iter(by_mac.values()))
+                primary = (advertised.host, advertised.port)
+                fallback = (leased.host, leased.port)
+                hubs.append(
+                    replace(
+                        advertised,
+                        target_id=leased.target_id,
+                        fallback_endpoint=fallback if primary != fallback else None,
+                    )
+                )
+            else:
+                hubs.extend(by_mac.values())
+        hubs.extend(mdns.values())
+        return {
+            f"{hub.name} ({hub.host})": hub
+            for hub in sorted(hubs, key=lambda item: (item.name.casefold(), item.host))
+            if not self._hub_is_registered(hub.tls_hostname, hub.target_id)
+        }
+
+    async def async_step_hub(self, user_input: dict[str, Any] | None = None):
+        """Choose a discovered hub or enter its address directly."""
+        errors: dict[str, str] = {}
+        if user_input is None:
+            self._hub_choices = await self._async_find_hub_choices()
+            if not self._hub_choices:
+                return await self.async_step_approval()
+        else:
+            selected = user_input.get("hub")
+            if selected == _MANUAL_HUB_ADDRESS:
+                return await self.async_step_approval()
+            hub = self._hub_choices.get(selected) if isinstance(selected, str) else None
+            if hub is not None:
+                if self._hub_is_registered(hub.tls_hostname, hub.target_id):
+                    return self.async_abort(reason="already_configured")
+                self._discovery = {
+                    CONF_HOST: hub.host,
+                    CONF_PORT: hub.port,
+                    CONF_TLS_HOSTNAME: hub.tls_hostname,
+                    CONF_TLS_TARGET_ID: hub.target_id,
+                    "fallback_endpoint": hub.fallback_endpoint,
+                    "name": hub.name,
+                }
+                result = await self.async_step_approval({})
+                if result["type"] != "form":
+                    return result
+                errors = result["errors"]
+                self._discovery = {}
+            else:
+                errors["base"] = "invalid_input"
+        return self.async_show_form(
+            step_id="hub",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("hub"): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=[*self._hub_choices, _MANUAL_HUB_ADDRESS],
+                            translation_key="worlty_hub_choice",
+                            mode=selector.SelectSelectorMode.DROPDOWN,
+                        )
+                    ),
+                }
+            ),
+            errors=errors,
+        )
 
     async def async_step_token(self, user_input: dict[str, Any] | None = None):
         """Authenticate a classic pad once and retain its protocol and hardware ID."""
@@ -663,6 +831,7 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 original = self._reauth_original_data or {}
+                details = user_input.get(_CONNECTION_DETAILS, user_input)
                 host = str(
                     self._discovery.get(CONF_HOST)
                     or user_input.get(CONF_HOST, original.get(CONF_HOST, ""))
@@ -679,9 +848,7 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_HOST: host,
                     CONF_PORT: int(
                         self._discovery.get(CONF_PORT)
-                        or user_input.get(
-                            CONF_PORT, original.get(CONF_PORT, DEFAULT_PORT)
-                        )
+                        or details.get(CONF_PORT, original.get(CONF_PORT, DEFAULT_PORT))
                     ),
                     CONF_TLS_HOSTNAME: tls_name,
                 }
@@ -690,11 +857,9 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     or not 1 <= self._connection[CONF_PORT] <= 65535
                 ):
                     raise ValueError("invalid PAD identity")
-                candidate = await async_probe_device(
-                    async_get_clientsession(self.hass),
-                    host=self._connection[CONF_HOST],
-                    port=self._connection[CONF_PORT],
-                    tls_hostname=self._connection[CONF_TLS_HOSTNAME],
+                candidate = await self._async_probe_approval_endpoint()
+                expected_target = expected_target or self._discovery.get(
+                    CONF_TLS_TARGET_ID
                 )
                 if expected_target and candidate[CONF_TLS_TARGET_ID] != expected_target:
                     raise WorltyPinMismatchError(
@@ -723,10 +888,15 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self._discovery.get("name")
                     or default_pad_name(candidate[CONF_TLS_TARGET_ID])
                 )
-                await self.async_set_unique_id(self._connection[CONF_DEVICE_ID])
+                await self.async_set_unique_id(
+                    self._connection[CONF_DEVICE_ID],
+                    raise_on_progress=self.context.get("source") != "user",
+                )
                 if self._reauth_entry is None:
+                    if self._hub_is_registered(tls_name, candidate[CONF_TLS_TARGET_ID]):
+                        return self.async_abort(reason="already_configured")
                     self._abort_if_unique_id_configured()
-                generation = str(user_input.get(CONF_BINDING_GENERATION, "")).strip()
+                generation = str(details.get(CONF_BINDING_GENERATION, "")).strip()
                 if generation and (
                     not re.fullmatch(r"[0-9a-f]{16}", generation)
                     or generation == "0000000000000000"
@@ -744,13 +914,14 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except WorltyPinMismatchError:
                 errors["base"] = "pin_mismatch"
             except (WorltyConnectionError, TimeoutError) as err:
+                timeout = isinstance(err, TimeoutError) or isinstance(
+                    err.__cause__, TimeoutError
+                )
                 _LOGGER.warning(
                     "Local identity probe failed: %s",
-                    type(
-                        err if isinstance(err, TimeoutError) else err.__cause__ or err
-                    ).__name__,
+                    "TimeoutError" if timeout else type(err.__cause__ or err).__name__,
                 )
-                errors["base"] = "cannot_connect"
+                errors["base"] = "connection_timeout" if timeout else "cannot_connect"
             except (TypeError, ValueError, KeyError, WorltyAuthenticationError):
                 errors["base"] = "invalid_input"
             else:
@@ -758,7 +929,9 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     return await self.async_step_confirm_rebind()
                 return await self.async_step_registration()
         schema: dict[Any, Any] = {}
-        show_advanced = self.context.get("show_advanced_options")
+        details_schema: dict[Any, Any] = {
+            vol.Optional(CONF_BINDING_GENERATION, default=""): str
+        }
         if not self._discovery:
             host_key = (
                 vol.Required(CONF_HOST, default=self._reauth_original_data[CONF_HOST])
@@ -767,15 +940,15 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
             schema[host_key] = str
             schema[vol.Optional(CONF_TLS_HOSTNAME)] = str
-            if show_advanced:
-                port_default = (self._reauth_original_data or {}).get(
-                    CONF_PORT, DEFAULT_PORT
-                )
-                schema[vol.Required(CONF_PORT, default=port_default)] = vol.All(
-                    vol.Coerce(int), vol.Range(min=1, max=65535)
-                )
-        if show_advanced:
-            schema[vol.Optional(CONF_BINDING_GENERATION, default="")] = str
+            port_default = (self._reauth_original_data or {}).get(
+                CONF_PORT, DEFAULT_PORT
+            )
+            details_schema[vol.Optional(CONF_PORT, default=port_default)] = vol.All(
+                vol.Coerce(int), vol.Range(min=1, max=65535)
+            )
+        schema[vol.Optional(_CONNECTION_DETAILS)] = section(
+            vol.Schema(details_schema), {"collapsed": True}
+        )
         form_schema = vol.Schema(schema)
         if self._reauth_entry is not None:
             form_schema = self.add_suggested_values_to_schema(
@@ -791,6 +964,36 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             },
         )
 
+    async def _async_probe_approval_endpoint(self) -> dict[str, str]:
+        """Try the alternate cached address only if the first cannot be reached."""
+        session = async_get_clientsession(self.hass)
+        tls_name = self._connection[CONF_TLS_HOSTNAME]
+        try:
+            return await async_probe_device(
+                session,
+                host=self._connection[CONF_HOST],
+                port=self._connection[CONF_PORT],
+                tls_hostname=tls_name,
+            )
+        except (WorltyConnectionError, TimeoutError) as err:
+            fallback = self._discovery.get("fallback_endpoint")
+            if (
+                not fallback
+                or not self._discovery.get(CONF_TLS_TARGET_ID)
+                or isinstance(err.__cause__, ClientSSLError)
+            ):
+                raise
+            host, port = fallback
+            candidate = await async_probe_device(
+                session, host=host, port=port, tls_hostname=tls_name
+            )
+            if candidate[CONF_TLS_TARGET_ID] != self._discovery[CONF_TLS_TARGET_ID]:
+                raise WorltyPinMismatchError(
+                    "Alternate address belongs to a different hub"
+                ) from err
+            self._connection.update({CONF_HOST: host, CONF_PORT: port})
+            return candidate
+
     def _manual_hub_identity(self, host: str, hint: str) -> tuple[str, str | None]:
         """Resolve a certificate name without requiring hostname resolution for an IP."""
         if hint:
@@ -802,15 +1005,9 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         except ValueError:
             return normalize_tls_hostname(host), None
 
-        if "dhcp" not in self.hass.config.components:
-            raise ValueError(
-                "Enter the hub hostname or hardware ID to verify this address"
-            )
-        from homeassistant.components.dhcp import async_discovered_service_info
-
         matches = {
             mac
-            for info in async_discovered_service_info(self.hass)
+            for info in self._cached_dhcp()
             if str(info.ip) == str(address) and (mac := _dhcp_hub_id(info))
         }
         if len(matches) != 1:
@@ -988,6 +1185,10 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data = self._registration_task.result()
         except WorltyIdentityMismatchError:
             return self.async_abort(reason="pin_mismatch")
+        except WorltyRegistrationUnavailableError:
+            return await self.async_step_registration_unavailable()
+        except WorltyApprovalUnconfirmedError:
+            return await self.async_step_approval_unconfirmed()
         except WorltyAuthenticationError:
             if self._pair_receipt_received:
                 return await self.async_step_retry()
@@ -995,6 +1196,8 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         except WorltyRequestError:
             return self.async_abort(reason="authentication_failed")
         except (WorltyConnectionError, TimeoutError) as err:
+            if isinstance(err, TimeoutError) or isinstance(err.__cause__, TimeoutError):
+                return await self.async_step_registration_timeout()
             _LOGGER.warning(
                 "Local registration failed: %s", type(err.__cause__ or err).__name__
             )
@@ -1037,6 +1240,50 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_create_entry(
             title=_entry_title(data[CONF_PAD_NAME], data[CONF_DEVICE_ID]), data=data
         )
+
+    def _registration_retry_menu(self, step_id: str):
+        """Keep the same hub and give its administrator a single retry action."""
+        return self.async_show_menu(
+            step_id=step_id,
+            menu_options=["retry_registration"],
+            description_placeholders={"name": self._flow_name()},
+        )
+
+    async def async_step_registration_unavailable(self, user_input=None):
+        """Explain what to do when the hub does not accept registration."""
+        return self._registration_retry_menu("registration_unavailable")
+
+    async def async_step_registration_timeout(self, user_input=None):
+        """Explain that the connection timed out and offer a retry."""
+        return self._registration_retry_menu("registration_timeout")
+
+    async def async_step_approval_unconfirmed(self, user_input=None):
+        """Ask the administrator to check for approval before sending a new proposal."""
+        return self.async_show_menu(
+            step_id="approval_unconfirmed",
+            menu_options=["retry_registration", "recover_registration"],
+            description_placeholders={"name": self._flow_name()},
+        )
+
+    async def async_step_recover_registration(self, user_input=None):
+        """Authenticate the same selected hub using a confirmed approval number."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            generation = str(user_input.get(CONF_BINDING_GENERATION, "")).strip()
+            if re.fullmatch(r"[a-f0-9]{16}", generation) and int(generation, 16):
+                self._resume_generation = generation
+                return await self.async_step_retry_registration()
+            errors[CONF_BINDING_GENERATION] = "invalid_input"
+        return self.async_show_form(
+            step_id="recover_registration",
+            data_schema=vol.Schema({vol.Required(CONF_BINDING_GENERATION): str}),
+            errors=errors,
+        )
+
+    async def async_step_retry_registration(self, user_input=None):
+        """Retry the selected hub without reopening device selection."""
+        self._registration_task = None
+        return await self.async_step_registration()
 
     async def async_step_retry(self, user_input=None):
         """Retry authentication after approval without proposing ADD again."""

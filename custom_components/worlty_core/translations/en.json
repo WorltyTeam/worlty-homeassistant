@@ -2,6 +2,20 @@
   "title": "Worlty",
   "config": {
     "step": {
+      "registration_unavailable": {
+        "title": "Open HA registration in the Worlty app",
+        "description": "{name} did not accept the registration connection. Open **Home Assistant registration** for this hub in the Worlty app, then retry.",
+        "menu_options": {
+          "retry_registration": "Retry"
+        }
+      },
+      "registration_timeout": {
+        "title": "Worlty Hub connection timed out",
+        "description": "{name} did not respond in time. Check the hub’s power and network connection, then retry.",
+        "menu_options": {
+          "retry_registration": "Retry"
+        }
+      },
       "retry": {
         "title": "Retry connection",
         "description": "Setup could not be completed. Try again with the connection details you entered."
@@ -13,27 +27,43 @@
           "confirm": "I confirm this is an expected security change"
         }
       },
+      "hub": {
+        "title": "Choose a Worlty Hub",
+        "description": "Open Home Assistant registration in the Worlty app, then select the hub to connect.",
+        "data": {
+          "hub": "Worlty Hub"
+        }
+      },
       "approval": {
         "title": "Connect Worlty Hub",
         "description": "Open Home Assistant registration in the Worlty app. Continue and approve the request in the app to view and control the devices connected to {name} in Home Assistant.",
         "data": {
           "host": "Worlty Hub address",
-          "port": "Connection port",
-          "tls_hostname": "Hub identifier",
-          "binding_generation": "Connection recovery number"
+          "tls_hostname": "Hub identifier"
         },
         "data_description": {
-          "host": "Enter the hub’s IP or .local address, such as 192.168.0.136 or worlty-123abc.local.",
-          "port": "Keep the default unless you have changed it.",
-          "tls_hostname": "When connecting by IP, enter the hub’s 12-character product ID or .local address if Home Assistant did not find the hub.",
-          "binding_generation": "Used only to recover an existing connection. Leave this blank unless you have been given a recovery number."
+          "host": "Enter the hub’s IP or .local address, such as 192.0.2.10 or worlty-c3d4e5.local.",
+          "tls_hostname": "When connecting by IP, enter the hub’s MAC address in uppercase if Home Assistant did not find the hub. For example, 02A1B2C3D4E5. You can also enter the hub’s .local address."
+        },
+        "sections": {
+          "connection_details": {
+            "name": "Connection details",
+            "data": {
+              "port": "Connection port",
+              "binding_generation": "Connection recovery number"
+            },
+            "data_description": {
+              "port": "Keep the default unless you have changed it.",
+              "binding_generation": "Used only to recover an existing connection. Leave this blank unless you have been given a recovery number."
+            }
+          }
         }
       },
       "user": {
         "title": "Connect Worlty",
         "description": "Choose the product you want to connect.",
         "menu_options": {
-          "approval": "Connect Worlty Hub",
+          "hub": "Connect Worlty Hub",
           "token": "Connect Classic Pad"
         }
       },
@@ -50,9 +80,28 @@
           "port": "Enter the connection port shown in the Worlty app.",
           "access_token": "Paste the access token you copied from the Worlty app."
         }
+      },
+      "approval_unconfirmed": {
+        "title": "Check the approval status",
+        "description": "The approval result for {name} was not received. Check the hub’s Home Assistant connection in the Worlty app. If it was not approved, open registration and retry. If it was approved, enter the recovery number if you have one.",
+        "menu_options": {
+          "retry_registration": "Retry if not approved",
+          "recover_registration": "Enter recovery number"
+        }
+      },
+      "recover_registration": {
+        "title": "Recover an approved connection",
+        "description": "Enter the connection recovery number you were given.",
+        "data": {
+          "binding_generation": "Connection recovery number"
+        },
+        "data_description": {
+          "binding_generation": "Used only to recover an existing connection. Leave this blank unless you have been given a recovery number."
+        }
       }
     },
     "error": {
+      "connection_timeout": "The Worlty Hub did not respond in time. Check the hub’s power and network connection, then retry.",
       "cannot_connect": "Could not connect. Check the device power, network connection and address, then try again.",
       "pin_mismatch": "The connection details do not match the selected Worlty Hub. Check that it is the same hub in the Worlty app before trying again.",
       "pairing_required": "In the Worlty app, open Home Assistant registration for this hub and approve the connection request.",
@@ -95,6 +144,11 @@
     }
   },
   "selector": {
+    "worlty_hub_choice": {
+      "options": {
+        "manual_address": "Enter address manually"
+      }
+    },
     "v1_mode": {
       "options": {
         "basic": "Basic",

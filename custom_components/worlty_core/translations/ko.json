@@ -2,6 +2,20 @@
   "title": "Worlty",
   "config": {
     "step": {
+      "registration_unavailable": {
+        "title": "월티 앱에서 HA 연결 등록 열기",
+        "description": "{name}이(가) 등록 연결을 받지 않았습니다. 월티 앱에서 이 허브의 **HA 연결 등록**을 연 뒤 다시 시도하세요.",
+        "menu_options": {
+          "retry_registration": "다시 시도"
+        }
+      },
+      "registration_timeout": {
+        "title": "월티 허브 응답 시간 초과",
+        "description": "{name}의 응답을 기다리다 시간이 초과되었습니다. 허브 전원과 네트워크 연결을 확인한 뒤 다시 시도하세요.",
+        "menu_options": {
+          "retry_registration": "다시 시도"
+        }
+      },
       "retry": {
         "title": "연결 다시 시도",
         "description": "연결을 완료하지 못했습니다. 입력한 연결 정보로 다시 시도해 주세요."
@@ -13,27 +27,43 @@
           "confirm": "예상한 보안 정보 변경임을 확인했습니다"
         }
       },
+      "hub": {
+        "title": "월티 허브 선택",
+        "description": "월티 앱에서 HA 연결 등록을 열고, 연결할 허브를 선택하세요.",
+        "data": {
+          "hub": "월티 허브"
+        }
+      },
       "approval": {
         "title": "월티 허브 연결",
         "description": "월티 앱에서 HA 연결 등록을 열어 주세요. 계속한 뒤 앱에서 요청을 승인하면 {name}에 연결된 기기를 Home Assistant에서도 확인하고 제어할 수 있습니다.",
         "data": {
           "host": "월티 허브 주소",
-          "port": "연결 포트",
-          "tls_hostname": "허브 확인 정보",
-          "binding_generation": "연결 복구 번호"
+          "tls_hostname": "허브 확인 정보"
         },
         "data_description": {
-          "host": "허브의 IP 주소 또는 .local 주소를 입력하세요. 예: 192.168.0.136 또는 worlty-123abc.local",
-          "port": "별도로 바꾸지 않았다면 기본값을 사용하세요.",
-          "tls_hostname": "IP로 연결할 때 HA가 허브를 찾지 못했다면 제품 고유번호 12자리 또는 허브의 .local 주소를 입력하세요.",
-          "binding_generation": "기존 연결을 복구할 때만 사용합니다. 별도로 안내받은 번호가 없다면 비워 두세요."
+          "host": "허브의 IP 주소 또는 .local 주소를 입력하세요. 예: 192.0.2.10 또는 worlty-c3d4e5.local",
+          "tls_hostname": "IP로 연결할 때 HA가 허브를 찾지 못했다면 MAC 주소를 대문자로 입력하세요. 예: 02A1B2C3D4E5. 허브의 .local 주소도 사용할 수 있습니다."
+        },
+        "sections": {
+          "connection_details": {
+            "name": "상세 연결 설정",
+            "data": {
+              "port": "연결 포트",
+              "binding_generation": "연결 복구 번호"
+            },
+            "data_description": {
+              "port": "별도로 바꾸지 않았다면 기본값을 사용하세요.",
+              "binding_generation": "기존 연결을 복구할 때만 사용합니다. 별도로 안내받은 번호가 없다면 비워 두세요."
+            }
+          }
         }
       },
       "user": {
         "title": "Worlty 연결",
         "description": "연결할 제품을 선택하세요.",
         "menu_options": {
-          "approval": "월티 허브 연결",
+          "hub": "월티 허브 연결",
           "token": "클래식 패드 연결"
         }
       },
@@ -50,9 +80,28 @@
           "port": "월티 앱에서 확인한 연결 포트를 입력하세요.",
           "access_token": "월티 앱에서 복사한 액세스 토큰을 붙여 넣으세요."
         }
+      },
+      "approval_unconfirmed": {
+        "title": "승인 상태 확인",
+        "description": "{name}의 승인 결과를 받지 못했습니다. 월티 앱에서 이 허브의 HA 연결 상태를 확인하세요. 연결이 승인되지 않았다면 등록 창을 열고 다시 시도하세요. 이미 승인됐다면 안내받은 연결 복구 번호를 입력할 수 있습니다.",
+        "menu_options": {
+          "retry_registration": "등록이 안 됐으면 다시 시도",
+          "recover_registration": "연결 복구 번호 입력"
+        }
+      },
+      "recover_registration": {
+        "title": "이미 승인한 연결 복구",
+        "description": "안내받은 연결 복구 번호를 입력하세요.",
+        "data": {
+          "binding_generation": "연결 복구 번호"
+        },
+        "data_description": {
+          "binding_generation": "기존 연결을 복구할 때만 사용합니다. 별도로 안내받은 번호가 없다면 비워 두세요."
+        }
       }
     },
     "error": {
+      "connection_timeout": "월티 허브의 응답 시간이 초과되었습니다. 허브 전원과 네트워크 연결을 확인한 뒤 다시 시도하세요.",
       "cannot_connect": "기기에 연결하지 못했습니다. 전원과 네트워크 연결, 입력한 주소를 확인한 뒤 다시 시도하세요.",
       "pin_mismatch": "선택한 월티 허브의 연결 정보와 일치하지 않습니다. 월티 앱에서 같은 허브인지 확인한 뒤 다시 시도하세요.",
       "pairing_required": "월티 앱에서 월티 허브의 Home Assistant 연결 등록을 열고 요청을 승인하세요.",
@@ -95,6 +144,11 @@
     }
   },
   "selector": {
+    "worlty_hub_choice": {
+      "options": {
+        "manual_address": "주소 직접 입력"
+      }
+    },
     "v1_mode": {
       "options": {
         "basic": "기본",

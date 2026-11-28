@@ -78,6 +78,7 @@ class DeviceSyncReceiver:
         self.fences: dict[str, dict[str, int]] = {key: {} for key in _COLLECTIONS}
         self.cap_fences: dict[str, dict[str, int]] = {}
         self._transfer: dict[str, Any] | None = None
+        self._record_count = 0
         self._raw_bytes = 0
         self._history_bytes = 0
 
@@ -328,19 +329,15 @@ class DeviceSyncReceiver:
                 return None
             return updates[key].get(ident, old_rows[key].get(ident))
 
-        # Count live rows and deleted IDs together without counting an ID's row and
-        # fence twice.
-        record_count = sum(
-            len(
-                (set(old_rows[key]) - removals[key])
-                | set(updates[key])
-                | set(old_fences[key])
-                | set(fence_updates[key])
-            )
-            for key in _COLLECTIONS
-        )
+        # Every removed row keeps a fence until the next epoch. Only new IDs
+        # increase the count of the union of rows and fences.
+        record_count = 0 if reset else self._record_count
         raw_bytes = 0 if reset else self._raw_bytes
         for key in _COLLECTIONS:
+            record_count += sum(
+                ident not in old_rows[key] and ident not in old_fences[key]
+                for ident in updates[key].keys() | fence_updates[key].keys()
+            )
             for ident in set(updates[key]) | removals[key]:
                 if ident in old_rows[key]:
                     raw_bytes -= _retained_size(old_rows[key][ident])
@@ -360,15 +357,33 @@ class DeviceSyncReceiver:
         if record_count > _MAX_RECORDS or raw_bytes + history_bytes > _MAX_BUFFER_BYTES:
             raise ValueError("Device records exceed local memory capacity")
 
-        prepared, change = self._prepare_projection(
-            read,
-            changed,
-            deleted,
-            reset,
-            cap_updates,
-            old_caps,
-            (set(old_rows["mv"]) - removals["mv"]) | set(updates["mv"]),
-        )
+        if (
+            reset
+            or (page is not None and page["sm"] == 1)
+            or any(changed[key] or deleted[key] for key in ("me", "md", "mv", "sd"))
+        ):
+            prepared, change = self._prepare_projection(
+                read,
+                changed,
+                deleted,
+                reset,
+                cap_updates,
+                old_caps,
+                (set(old_rows["mv"]) - removals["mv"]) | set(updates["mv"]),
+            )
+        else:
+            # State revisions cannot change membership, platform or device ownership.
+            states = {}
+            self._prepare_entity_states(
+                states,
+                self.model.entities,
+                changed["se"] | deleted["se"],
+                read,
+                cap_updates,
+                old_caps,
+            )
+            prepared = {"entities": (states, set())}
+            change = WorltyModelChange(updated=frozenset(states))
         # Do not invoke callbacks, await, or transform data between these commit steps.
         if reset:
             self.rows, self.fences, self.cap_fences = old_rows, old_fences, {}
@@ -382,6 +397,7 @@ class DeviceSyncReceiver:
                 self.cap_fences.pop(ident, None)
             else:
                 self.cap_fences[ident] = caps
+        self._record_count = record_count
         self._raw_bytes = raw_bytes
         self._history_bytes = history_bytes
         if page is not None:
@@ -511,6 +527,25 @@ class DeviceSyncReceiver:
             if len(values) == 1
         }
 
+    def _prepare_entity_states(
+        self, staged, old_entities, affected, read, cap_updates, old_caps
+    ):
+        """Decode only affected states into new resource instances before commit."""
+        for ident in affected:
+            resource = staged.get(ident)
+            if resource is None and (previous := old_entities.get(ident)) is not None:
+                resource = replace(previous)
+            if resource is None:
+                continue
+            row = read("se", ident)
+            resource.state = {} if row is None else self._semantic_state(resource, row)
+            caps = cap_updates.get(ident, old_caps.get(ident, {})) or {}
+            resource.state_revision = (
+                0 if row is None else max([row["rv"], *caps.values()])
+            )
+            resource.state_timestamp_ms = 0 if row is None else row.get("ts", 0)
+            staged[ident] = resource
+
     def _prepare_projection(
         self, read, changed, deleted, reset, cap_updates, old_caps, view_ids
     ):
@@ -579,22 +614,14 @@ class DeviceSyncReceiver:
                         },
                     }
         affected = changed["me"] | changed["se"] | deleted["se"]
-        for ident in affected:
-            if ident in deleted["me"]:
-                continue
-            resource = prepared["entities"][0].get(ident)
-            if resource is None and not reset and ident in old_entities:
-                resource = replace(old_entities[ident])
-            if resource is None:
-                continue
-            row = read("se", ident)
-            resource.state = {} if row is None else self._semantic_state(resource, row)
-            caps = cap_updates.get(ident, old_caps.get(ident, {})) or {}
-            resource.state_revision = (
-                0 if row is None else max([row["rv"], *caps.values()])
-            )
-            resource.state_timestamp_ms = 0 if row is None else row.get("ts", 0)
-            prepared["entities"][0][ident] = resource
+        self._prepare_entity_states(
+            prepared["entities"][0],
+            {} if reset else old_entities,
+            affected - deleted["me"],
+            read,
+            cap_updates,
+            old_caps,
+        )
         for ident in changed["sd"] | deleted["sd"]:
             row = read("sd", ident)
             if row is None:
@@ -696,6 +723,11 @@ class DeviceSyncReceiver:
             updated_devices=frozenset(changed_devices & new_devices),
             removed_devices=frozenset(old_devices - new_devices),
             reparented=frozenset(reparented),
+            updated_inputs=frozenset(
+                ident
+                for ident in changed["me"] & new_ids
+                if resource_at(ident).entity_type == 7
+            ),
         )
 
     @staticmethod

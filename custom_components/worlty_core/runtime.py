@@ -961,11 +961,7 @@ class WorltyRuntime:
                 or change.retyped
                 or change.deactivated
                 or change.reparented
-                or any(
-                    (resource := self.model.entities.get(resource_id)) is not None
-                    and resource.entity_type == 7
-                    for resource_id in change.updated
-                )
+                or change.updated_inputs
             ):
                 self._create_owned_task(
                     self._async_remove_registry_entities(change, full=full),
@@ -989,7 +985,7 @@ class WorltyRuntime:
                         if device_id not in self.model.devices:
                             stale_device_ids.add(device_id)
                 removed_device_ids |= frozenset(stale_device_ids)
-            if change.all_ids or change.all_device_ids:
+            if change.updated_devices:
                 self._sync_device_registry_metadata(change)
         except (HomeAssistantError, ValueError, TypeError, KeyError):
             _LOGGER.exception(
@@ -1125,17 +1121,12 @@ class WorltyRuntime:
         # Defer removal beyond the receive callback even with HA eager tasks.
         await asyncio.sleep(0)
         resource_ids = (
-            change.removed | change.retyped | change.deactivated | change.reparented
+            change.removed
+            | change.retyped
+            | change.deactivated
+            | change.reparented
+            | change.updated_inputs
         )
-        # Input fields can disappear or change platform while their parent remains tp=7.
-        # Disabled HA entities have no listeners, so also reconcile the registry
-        # directly.
-        resource_ids |= {
-            resource_id
-            for resource_id in change.updated
-            if (resource := self.model.entities.get(resource_id)) is not None
-            and resource.entity_type == 7
-        }
         if not full and not resource_ids:
             return
         pad_id = str(self.entry.data[CONF_DEVICE_ID])

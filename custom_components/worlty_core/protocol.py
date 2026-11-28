@@ -14,7 +14,13 @@ from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
 
-from aiohttp import ClientError, ClientSession, ClientWebSocketResponse, WSMsgType
+from aiohttp import (
+    ClientError,
+    ClientSession,
+    ClientWebSocketResponse,
+    ServerDisconnectedError,
+    WSMsgType,
+)
 from yarl import URL
 
 from .const import (
@@ -37,9 +43,11 @@ from .crypto import (
 )
 from .errors import (
     DeviceApiValidationError,
+    WorltyApprovalUnconfirmedError,
     WorltyAuthenticationError,
     WorltyConnectionError,
     WorltyIdentityMismatchError,
+    WorltyRegistrationUnavailableError,
     WorltyRequestError,
 )
 from .identity import WorltyClientIdentity
@@ -163,6 +171,10 @@ def _auth_receipt_identifier(value: Any) -> str:
     return value
 
 
+class _PeerUnavailable(WorltyConnectionError):
+    """The WebSocket peer or its TLS transport is no longer available."""
+
+
 def _peer_certificate_der(websocket: ClientWebSocketResponse) -> bytes:
     """Read the leaf certificate after TLS chain and hostname validation."""
     ssl_object = websocket.get_extra_info("ssl_object")
@@ -170,7 +182,7 @@ def _peer_certificate_der(websocket: ClientWebSocketResponse) -> bytes:
         ssl_object.getpeercert(binary_form=True) if ssl_object is not None else None
     )
     if not certificate:
-        raise WorltyConnectionError("WSS peer certificate is unavailable")
+        raise _PeerUnavailable("WSS peer certificate is unavailable")
     return certificate
 
 
@@ -196,6 +208,8 @@ async def _receive_json(
     """Receive one JSON object or raise a transport validation error."""
     async with asyncio.timeout(timeout):
         message = await websocket.receive()
+    if message.type in {WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED}:
+        raise _PeerUnavailable(f"unexpected WebSocket frame: {message.type}")
     if message.type != WSMsgType.TEXT:
         raise WorltyConnectionError(f"unexpected WebSocket frame: {message.type}")
     try:
@@ -342,6 +356,7 @@ async def async_pair_device(
         expected_target_id=expected_target_id,
     )
     websocket = None
+    proposal_sent = False
     try:
         async with asyncio.timeout_at(approval_deadline):
             websocket = await _open_verified(session, path=LOCAL_API_PATH, **connection)
@@ -353,11 +368,22 @@ async def async_pair_device(
                 raise WorltyIdentityMismatchError("PAD challenge identity mismatch")
             await websocket.close()
             websocket = None
-            websocket = await _open_verified(
-                session, path=LOCAL_PAIRING_PATH, **connection
-            )
-            async with asyncio.timeout(5.0):
+            try:
+                websocket = await _open_verified(
+                    session, path=LOCAL_PAIRING_PATH, **connection
+                )
                 pairing = await _receive_json(websocket, timeout=5.0)
+            except (
+                _PeerUnavailable,
+                ServerDisconnectedError,
+                ConnectionResetError,
+            ) as err:
+                # The identity endpoint already succeeded. Firmware can close the
+                # registration endpoint without explaining why it refused admission.
+                raise WorltyRegistrationUnavailableError(
+                    "PAD did not accept the registration connection"
+                ) from err
+            async with asyncio.timeout(5.0):
                 _read_challenge(pairing, pairing=True)
                 if pairing["t"] != "pair_challenge":
                     raise WorltyAuthenticationError("PAD pair challenge missing")
@@ -392,6 +418,7 @@ async def async_pair_device(
                         encode_local_pairing_proposal_transcript(fields),
                     ),
                 }
+                proposal_sent = True
                 await websocket.send_json(frame)
             if proposal_ready is not None:
                 proposal_ready(
@@ -420,7 +447,14 @@ async def async_pair_device(
             ):
                 raise WorltyAuthenticationError("PAD pairing receipt mismatch")
             return AUTH_SCOPES, _binding_generation(result.get("binding_generation"))
-    except (ClientError, TimeoutError) as err:
+    except (ClientError, WorltyConnectionError, OSError, TimeoutError) as err:
+        if proposal_sent:
+            # Receipt loss cannot establish whether the hub saved the approval.
+            raise WorltyApprovalUnconfirmedError(
+                "PAD registration approval was not confirmed"
+            ) from err
+        if isinstance(err, WorltyConnectionError):
+            raise
         raise WorltyConnectionError("Local registration did not complete") from err
     finally:
         if websocket is not None:

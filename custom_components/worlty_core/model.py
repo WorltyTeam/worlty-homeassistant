@@ -146,6 +146,7 @@ class WorltyModelChange:
     activated: frozenset[str] = frozenset()
     deactivated: frozenset[str] = frozenset()
     reparented: frozenset[str] = frozenset()
+    updated_inputs: frozenset[str] = frozenset()
     _all_ids_cache: frozenset[str] | None = field(
         default=None, init=False, repr=False, compare=False
     )
