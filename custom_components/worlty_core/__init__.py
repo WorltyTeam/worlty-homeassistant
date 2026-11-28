@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT
@@ -19,6 +20,7 @@ from .const import (
     CONF_DEVICE_ID,
     CONF_PROTOCOL,
     CONF_TLS_HOSTNAME,
+    CONF_TLS_TARGET_ID,
     DOMAIN,
     PLATFORMS,
     PROTOCOL_V1,
@@ -64,9 +66,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             title=entry.title,
             pad_id=pad_id,
         )
+        target_id = entry.data.get(CONF_TLS_TARGET_ID)
+        connections = (
+            {(dr.CONNECTION_NETWORK_MAC, dr.format_mac(target_id))}
+            if isinstance(target_id, str) and re.fullmatch(r"[0-9A-F]{12}", target_id)
+            else set()
+        )
         dr.async_get(hass).async_get_or_create(
             config_entry_id=entry.entry_id,
             identifiers={(DOMAIN, pad_id)},
+            connections=connections,
             manufacturer="Worlty",
             model="월티 허브",
             name=parent_device_name(pad_name, pad_id),

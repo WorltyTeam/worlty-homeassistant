@@ -1,19 +1,19 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/WorltyTeam/worlty-homeassistant/v2.0.10/assets/products/worlty-hub-hero.png" alt="Worlty 월티 허브" width="640">
+  <img src="https://raw.githubusercontent.com/WorltyTeam/worlty-homeassistant/v2.0.11/assets/products/worlty-hub-hero.png" alt="Worlty 월티 허브" width="640">
 </p>
 
 <p align="center">월티에 연결된 조명·냉난방·환기 기기를 Home Assistant에서도 사용하세요.</p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/WorltyTeam/worlty-homeassistant/v2.0.10/assets/badges/version.svg" alt="버전 2.0.10">
-  <img src="https://raw.githubusercontent.com/WorltyTeam/worlty-homeassistant/v2.0.10/assets/badges/home-assistant.svg" alt="Home Assistant 2026.9.2 이상">
+  <img src="https://raw.githubusercontent.com/WorltyTeam/worlty-homeassistant/v2.0.11/assets/badges/version.svg" alt="버전 2.0.11">
+  <img src="https://raw.githubusercontent.com/WorltyTeam/worlty-homeassistant/v2.0.11/assets/badges/home-assistant.svg" alt="Home Assistant 2026.9.2 이상">
 </p>
 
 [버전별 변경 내역](https://github.com/WorltyTeam/worlty-homeassistant/blob/release/2.0.0/CHANGELOG.md)
 
 | 클래식 패드 | 월티 허브 |
 | :---: | :---: |
-| <img src="https://raw.githubusercontent.com/WorltyTeam/worlty-homeassistant/v2.0.10/assets/products/classic-pad.jpg" alt="클래식 패드 제품 사진" width="240"> | <img src="https://raw.githubusercontent.com/WorltyTeam/worlty-homeassistant/v2.0.10/assets/products/worlty-hub.png" alt="월티 허브 제품 사진" width="240"> |
+| <img src="https://raw.githubusercontent.com/WorltyTeam/worlty-homeassistant/v2.0.11/assets/products/classic-pad.jpg" alt="클래식 패드 제품 사진" width="240"> | <img src="https://raw.githubusercontent.com/WorltyTeam/worlty-homeassistant/v2.0.11/assets/products/worlty-hub.png" alt="월티 허브 제품 사진" width="240"> |
 | 월티 앱의 액세스 토큰으로 연결합니다. | 월티 앱에서 연결 요청을 승인합니다. |
 | [클래식 패드 연결 안내](#클래식-패드-연결) | [월티 허브 연결 안내](#월티-허브-연결) |
 
@@ -62,7 +62,7 @@ Marketplace 또는 HACS의 **사용자 지정 저장소**에 `https://github.com
 2. Home Assistant의 **설정 > 기기 및 서비스**에서 검색된 허브를 선택하고 연결 요청을 보내세요.
 3. 월티 앱에서 해당 요청을 승인하세요. 승인되면 Home Assistant에서 연결이 완료됩니다.
 
-**제품이 자동으로 검색되지 않나요?** 아래 버튼을 누르거나 **통합구성요소 추가 > Worlty**로 들어가 사용하는 제품을 선택하세요. 클래식 패드는 월티 앱의 주소·포트·토큰을, 월티 허브는 `.local`로 끝나는 주소를 입력하면 됩니다. 예: `worlty-123abc.local`
+**제품이 자동으로 검색되지 않나요?** 아래 버튼을 누르거나 **통합구성요소 추가 > Worlty**로 들어가 사용하는 제품을 선택하세요. 클래식 패드는 월티 앱의 주소·포트·토큰을 입력합니다. 월티 허브는 IP 또는 `.local` 주소를 입력합니다. IP로 연결할 때 Home Assistant가 허브를 찾지 못했다면 제품 고유번호 12자리 또는 허브의 `.local` 주소를 함께 입력하세요.
 
 [![Home Assistant에 Worlty 추가하기](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=worlty_core)
 

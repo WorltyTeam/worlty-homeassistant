@@ -1,5 +1,15 @@
 # 변경 내역
 
+## v2.0.11 · 2026-11-28
+
+- 월티 허브를 DHCP로도 자동검색할 수 있습니다. 연결은 월티 앱에서 승인합니다.
+- 수동 등록 화면에서 월티 허브의 IP 주소를 입력할 수 있습니다. Home Assistant가 허브를 찾지 못했다면 제품 고유번호 또는 `.local` 주소를 함께 입력하세요.
+- 이미 등록한 허브의 IP가 바뀌면 같은 허브인지 확인하고 주소를 갱신합니다. 기존 엔티티 ID와 설정은 유지됩니다.
+
+업데이트한 뒤에는 Home Assistant를 재시작해 주세요.
+
+[설치·연결 안내](https://github.com/WorltyTeam/worlty-homeassistant#readme) · [버전별 변경 내역](https://github.com/WorltyTeam/worlty-homeassistant/blob/release/2.0.0/CHANGELOG.md)
+
 ## v2.0.10 · 2026-11-28
 
 - 월티 허브의 기기 구성이 바뀌면 기존 엔티티 ID와 사용자 설정을 유지하면서 소속 기기를 갱신합니다.

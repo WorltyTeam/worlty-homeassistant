@@ -15,17 +15,17 @@
       },
       "approval": {
         "title": "Connect Worlty Hub",
-        "description": "Continue to send a connection request to the Worlty app. Once you approve it, you can view and control the devices connected to {name} in Home Assistant.",
+        "description": "Open Home Assistant registration in the Worlty app. Continue and approve the request in the app to view and control the devices connected to {name} in Home Assistant.",
         "data": {
           "host": "Worlty Hub address",
           "port": "Connection port",
-          "tls_hostname": "Hub .local address",
+          "tls_hostname": "Hub identifier",
           "binding_generation": "Connection recovery number"
         },
         "data_description": {
-          "host": "Use an address ending in .local for a new connection, such as worlty-123abc.local.",
+          "host": "Enter the hub’s IP or .local address, such as 192.168.0.136 or worlty-123abc.local.",
           "port": "Keep the default unless you have changed it.",
-          "tls_hostname": "Enter the hub’s .local address for device verification, even when connecting by IP address.",
+          "tls_hostname": "When connecting by IP, enter the hub’s 12-character product ID or .local address if Home Assistant did not find the hub.",
           "binding_generation": "Used only to recover an existing connection. Leave this blank unless you have been given a recovery number."
         }
       },

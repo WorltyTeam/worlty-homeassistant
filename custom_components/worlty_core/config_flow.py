@@ -7,8 +7,8 @@ import errno
 import logging
 import re
 import ssl
-from ipaddress import IPv4Address
-from typing import Any
+from ipaddress import IPv4Address, ip_address
+from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
 from aiohttp import (
@@ -56,6 +56,9 @@ from .naming import config_entry_title, default_pad_name
 from .protocol import WorltyLocalClient, async_pair_device, async_probe_device
 from .tls import normalize_tls_hostname
 
+if TYPE_CHECKING:
+    from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
+
 _LOGGER = logging.getLogger(__name__)
 
 _DISCOVERY_PROFILE = (
@@ -101,6 +104,22 @@ def _hardware_id(value: str) -> str:
     """Normalize an advertised MAC; TXT is a hint, not authentication."""
     value = value.replace(":", "").replace("-", "").upper()
     return value if re.fullmatch(r"[0-9A-F]{12}", value) else ""
+
+
+def _hub_tls_name(mac: str) -> str:
+    """Derive the factory certificate name from a verified-format hardware ID."""
+    return f"worlty-{mac[-6:].lower()}.local"
+
+
+def _dhcp_hub_id(info: DhcpServiceInfo) -> str:
+    """Match a hub DHCP hostname against its MAC suffix before any probe."""
+    mac = _hardware_id(info.macaddress)
+    if mac and info.hostname.lower().rstrip(".") in {
+        _hub_tls_name(mac),
+        _hub_tls_name(mac).removesuffix(".local"),
+    }:
+        return mac
+    return ""
 
 
 def _display_name(value: str, fallback: str) -> str:
@@ -291,6 +310,47 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         port = discovery_info.port
         if not host or type(port) is not int or not 1 <= port <= 65535:
             return self.async_abort(reason="invalid_discovery")
+        return await self._async_discover_hub(
+            host,
+            port,
+            tls_hostname,
+            allow_new=discovery_info.type == "_worlty-pair._tcp.local.",
+            name=_discovery_name(discovery_info, ""),
+        )
+
+    async def async_step_dhcp(self, discovery_info: DhcpServiceInfo):
+        """Use DHCP addresses while retaining hub TLS and app approval checks."""
+        mac = _hardware_id(discovery_info.macaddress)
+        try:
+            address = IPv4Address(discovery_info.ip)
+        except ValueError:
+            return self.async_abort(reason="invalid_discovery")
+        if (
+            not mac
+            or address.is_unspecified
+            or address.is_multicast
+            or address.is_loopback
+        ):
+            return self.async_abort(reason="invalid_discovery")
+        return await self._async_discover_hub(
+            str(address),
+            DEFAULT_PORT,
+            _hub_tls_name(mac),
+            allow_new=bool(_dhcp_hub_id(discovery_info)),
+            dhcp_mac=mac,
+        )
+
+    async def _async_discover_hub(
+        self,
+        host: str,
+        port: int,
+        tls_hostname: str,
+        *,
+        allow_new: bool,
+        name: str = "",
+        dhcp_mac: str | None = None,
+    ):
+        """Share identification, duplicate handling and approval between discovery sources."""
         entries = [
             entry
             for entry in self.hass.config_entries.async_entries(DOMAIN)
@@ -300,7 +360,11 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             (
                 entry
                 for entry in entries
-                if entry.data.get(CONF_TLS_HOSTNAME) == tls_hostname
+                if (
+                    entry.data.get(CONF_TLS_TARGET_ID) == dhcp_mac
+                    if dhcp_mac is not None
+                    else entry.data.get(CONF_TLS_HOSTNAME) == tls_hostname
+                )
             ),
             None,
         )
@@ -309,6 +373,15 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if known is not None and getattr(known, "disabled_by", None) is not None:
             await self.async_set_unique_id(known.data[CONF_DEVICE_ID])
             return self.async_abort(reason="already_configured")
+        if original is not None and dhcp_mac is not None:
+            port = original.get(CONF_PORT)
+            tls_hostname = original.get(CONF_TLS_HOSTNAME)
+            if (
+                type(port) is not int
+                or not 1 <= port <= 65535
+                or not isinstance(tls_hostname, str)
+            ):
+                return self.async_abort(reason="invalid_discovery")
         if (
             known is not None
             and known.data.get(CONF_HOST) == host
@@ -318,8 +391,12 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # An unchanged configured endpoint needs no reconnection.
             await self.async_set_unique_id(known.data[CONF_DEVICE_ID])
             return self.async_abort(reason="already_configured")
-        if known is None and discovery_info.type != "_worlty-pair._tcp.local.":
-            return self.async_abort(reason="registration_not_open")
+        if known is None and not allow_new:
+            return self.async_abort(
+                reason="registration_not_open"
+                if dhcp_mac is None
+                else "invalid_discovery"
+            )
         session = async_get_clientsession(self.hass)
         for attempt in range(len(_DISCOVERY_IPV4_RESET_DELAYS) + 1):
             try:
@@ -341,6 +418,8 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 return self.async_abort(reason="authentication_failed")
             else:
                 break
+        if dhcp_mac is not None and candidate[CONF_TLS_TARGET_ID] != dhcp_mac:
+            return self.async_abort(reason="pin_mismatch")
         if known is None:
             entries = [
                 entry
@@ -358,6 +437,8 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 None,
             )
             if known is not None:
+                if dhcp_mac is not None:
+                    return self.async_abort(reason="already_configured")
                 original = dict(known.data)
                 original_unique_id = getattr(known, "unique_id", None)
         if known is not None:
@@ -370,14 +451,11 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 for key in (CONF_DEVICE_ID, CONF_TLS_TARGET_ID, CONF_TLS_SPKI_SHA256)
             ):
                 return self.async_abort(reason="pin_mismatch")
+            endpoint = {CONF_HOST: host}
+            if dhcp_mac is None:
+                endpoint.update({CONF_PORT: port, CONF_TLS_HOSTNAME: tls_hostname})
             self.hass.config_entries.async_update_entry(
-                known,
-                data={
-                    **known.data,
-                    CONF_HOST: host,
-                    CONF_PORT: port,
-                    CONF_TLS_HOSTNAME: tls_hostname,
-                },
+                known, data={**known.data, **endpoint}
             )
             await self.async_set_unique_id(candidate[CONF_DEVICE_ID])
             return self.async_abort(reason="already_configured")
@@ -388,9 +466,7 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_PORT: port,
             CONF_TLS_HOSTNAME: tls_hostname,
             **candidate,
-            "name": _discovery_name(
-                discovery_info, default_pad_name(candidate[CONF_TLS_TARGET_ID])
-            ),
+            "name": name or default_pad_name(candidate[CONF_TLS_TARGET_ID]),
         }
         self._set_flow_name(self._discovery["name"])
         return await self.async_step_user()
@@ -575,7 +651,7 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def async_step_approval(self, user_input: dict[str, Any] | None = None):
-        """Verify identity after discovery confirmation or hostname entry."""
+        """Verify identity after discovery confirmation or manual address entry."""
         if (
             self._reauth_original_data
             and self._reauth_original_data.get(CONF_PROTOCOL) == PROTOCOL_V1
@@ -587,28 +663,27 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             try:
                 original = self._reauth_original_data or {}
-                self._connection = {
-                    CONF_HOST: str(
-                        self._discovery.get(CONF_HOST)
-                        or user_input.get(CONF_HOST, original.get(CONF_HOST, ""))
+                host = str(
+                    self._discovery.get(CONF_HOST)
+                    or user_input.get(CONF_HOST, original.get(CONF_HOST, ""))
+                ).strip()
+                tls_name, expected_target = self._manual_hub_identity(
+                    host,
+                    str(
+                        self._discovery.get(CONF_TLS_HOSTNAME)
+                        or user_input.get(CONF_TLS_HOSTNAME)
+                        or original.get(CONF_TLS_HOSTNAME, "")
                     ).strip(),
+                )
+                self._connection = {
+                    CONF_HOST: host,
                     CONF_PORT: int(
                         self._discovery.get(CONF_PORT)
                         or user_input.get(
                             CONF_PORT, original.get(CONF_PORT, DEFAULT_PORT)
                         )
                     ),
-                    CONF_TLS_HOSTNAME: normalize_tls_hostname(
-                        str(
-                            self._discovery.get(CONF_TLS_HOSTNAME)
-                            or user_input.get(
-                                CONF_TLS_HOSTNAME,
-                                original.get(
-                                    CONF_TLS_HOSTNAME, user_input.get(CONF_HOST, "")
-                                ),
-                            )
-                        )
-                    ),
+                    CONF_TLS_HOSTNAME: tls_name,
                 }
                 if (
                     not self._connection[CONF_HOST]
@@ -621,6 +696,10 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     port=self._connection[CONF_PORT],
                     tls_hostname=self._connection[CONF_TLS_HOSTNAME],
                 )
+                if expected_target and candidate[CONF_TLS_TARGET_ID] != expected_target:
+                    raise WorltyPinMismatchError(
+                        "PAD TLS hardware identity does not match the selected hub"
+                    )
                 if CONF_DEVICE_ID in self._discovery and any(
                     candidate[key] != self._discovery[key]
                     for key in (
@@ -667,7 +746,9 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except (WorltyConnectionError, TimeoutError) as err:
                 _LOGGER.warning(
                     "Local identity probe failed: %s",
-                    type(err.__cause__ or err).__name__,
+                    type(
+                        err if isinstance(err, TimeoutError) else err.__cause__ or err
+                    ).__name__,
                 )
                 errors["base"] = "cannot_connect"
             except (TypeError, ValueError, KeyError, WorltyAuthenticationError):
@@ -685,6 +766,7 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else vol.Required(CONF_HOST)
             )
             schema[host_key] = str
+            schema[vol.Optional(CONF_TLS_HOSTNAME)] = str
             if show_advanced:
                 port_default = (self._reauth_original_data or {}).get(
                     CONF_PORT, DEFAULT_PORT
@@ -692,11 +774,6 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 schema[vol.Required(CONF_PORT, default=port_default)] = vol.All(
                     vol.Coerce(int), vol.Range(min=1, max=65535)
                 )
-                if self._reauth_entry is not None:
-                    tls_hostname = self._reauth_original_data[CONF_TLS_HOSTNAME]
-                    schema[vol.Required(CONF_TLS_HOSTNAME, default=tls_hostname)] = str
-                else:
-                    schema[vol.Optional(CONF_TLS_HOSTNAME)] = str
         if show_advanced:
             schema[vol.Optional(CONF_BINDING_GENERATION, default="")] = str
         form_schema = vol.Schema(schema)
@@ -713,6 +790,35 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 "name": self._flow_name(),
             },
         )
+
+    def _manual_hub_identity(self, host: str, hint: str) -> tuple[str, str | None]:
+        """Resolve a certificate name without requiring hostname resolution for an IP."""
+        if hint:
+            if mac := _hardware_id(hint):
+                return _hub_tls_name(mac), mac
+            return normalize_tls_hostname(hint), None
+        try:
+            address = ip_address(host)
+        except ValueError:
+            return normalize_tls_hostname(host), None
+
+        if "dhcp" not in self.hass.config.components:
+            raise ValueError(
+                "Enter the hub hostname or hardware ID to verify this address"
+            )
+        from homeassistant.components.dhcp import async_discovered_service_info
+
+        matches = {
+            mac
+            for info in async_discovered_service_info(self.hass)
+            if str(info.ip) == str(address) and (mac := _dhcp_hub_id(info))
+        }
+        if len(matches) != 1:
+            raise ValueError(
+                "Enter the hub hostname or hardware ID to verify this address"
+            )
+        (mac,) = matches
+        return _hub_tls_name(mac), mac
 
     async def async_step_confirm_rebind(self, user_input: dict[str, Any] | None = None):
         """Require explicit administrator action when the TLS key changes."""

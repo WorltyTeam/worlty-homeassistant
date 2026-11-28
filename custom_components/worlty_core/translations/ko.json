@@ -15,17 +15,17 @@
       },
       "approval": {
         "title": "월티 허브 연결",
-        "description": "계속하면 월티 앱에 연결 요청을 보냅니다. 앱에서 승인하면 {name}에 연결된 기기를 Home Assistant에서도 확인하고 제어할 수 있습니다.",
+        "description": "월티 앱에서 HA 연결 등록을 열어 주세요. 계속한 뒤 앱에서 요청을 승인하면 {name}에 연결된 기기를 Home Assistant에서도 확인하고 제어할 수 있습니다.",
         "data": {
           "host": "월티 허브 주소",
           "port": "연결 포트",
-          "tls_hostname": "허브의 .local 주소",
+          "tls_hostname": "허브 확인 정보",
           "binding_generation": "연결 복구 번호"
         },
         "data_description": {
-          "host": "처음 연결할 때는 .local로 끝나는 허브 주소를 입력하세요. 예: worlty-123abc.local",
+          "host": "허브의 IP 주소 또는 .local 주소를 입력하세요. 예: 192.168.0.136 또는 worlty-123abc.local",
           "port": "별도로 바꾸지 않았다면 기본값을 사용하세요.",
-          "tls_hostname": "IP 주소로 연결하는 경우에도 기기를 확인할 수 있도록 허브의 .local 주소를 함께 입력해 주세요.",
+          "tls_hostname": "IP로 연결할 때 HA가 허브를 찾지 못했다면 제품 고유번호 12자리 또는 허브의 .local 주소를 입력하세요.",
           "binding_generation": "기존 연결을 복구할 때만 사용합니다. 별도로 안내받은 번호가 없다면 비워 두세요."
         }
       },
