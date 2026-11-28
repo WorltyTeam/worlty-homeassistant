@@ -1,5 +1,14 @@
 # 변경 내역
 
+## v2.0.10 · 2026-11-28
+
+- 월티 허브의 기기 구성이 바뀌면 기존 엔티티 ID와 사용자 설정을 유지하면서 소속 기기를 갱신합니다.
+- 월티 허브의 상태 수신이 일시적으로 중단될 때 자동으로 복구하도록 개선했습니다.
+
+업데이트한 뒤에는 Home Assistant를 재시작해 주세요. 기존 기기 연결은 유지됩니다.
+
+[설치·연결 안내](https://github.com/WorltyTeam/worlty-homeassistant#readme) · [버전별 변경 내역](https://github.com/WorltyTeam/worlty-homeassistant/blob/release/2.0.0/CHANGELOG.md)
+
 ## v2.0.9 · 2026-11-19
 
 월티 허브 자동발견 중 연결이 갑자기 끊기면 같은 주소로 최대 두 번 다시 시도합니다. 첫 재시도는 1초 뒤, 다시 끊기면 2초 뒤에 진행합니다.
