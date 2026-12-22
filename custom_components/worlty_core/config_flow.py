@@ -57,8 +57,13 @@ from .errors import (
 )
 from .identity import async_get_client_identity
 from .naming import config_entry_title, default_pad_name
-from .protocol import WorltyLocalClient, async_pair_device, async_probe_device
-from .tls import normalize_tls_hostname
+from .protocol import (
+    WorltyLocalClient,
+    async_pair_device,
+    async_probe_device,
+    async_read_hub_certificate,
+)
+from .tls import hub_tls_name, normalize_tls_hostname
 
 if TYPE_CHECKING:
     from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
@@ -125,17 +130,12 @@ def _hardware_id(value: str) -> str:
     return value if re.fullmatch(r"[0-9A-F]{12}", value) else ""
 
 
-def _hub_tls_name(mac: str) -> str:
-    """Derive the factory certificate name from a verified-format hardware ID."""
-    return f"worlty-{mac[-6:].lower()}.local"
-
-
 def _dhcp_hub_id(info: DhcpServiceInfo) -> str:
     """Match a hub DHCP hostname against its MAC suffix before any probe."""
     mac = _hardware_id(info.macaddress)
     if mac and info.hostname.lower().rstrip(".") in {
-        _hub_tls_name(mac),
-        _hub_tls_name(mac).removesuffix(".local"),
+        hub_tls_name(mac),
+        hub_tls_name(mac).removesuffix(".local"),
     }:
         return mac
     return ""
@@ -356,7 +356,7 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return await self._async_discover_hub(
             str(address),
             DEFAULT_PORT,
-            _hub_tls_name(mac),
+            hub_tls_name(mac),
             allow_new=bool(_dhcp_hub_id(discovery_info)),
             dhcp_mac=mac,
         )
@@ -647,7 +647,7 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 continue
             if address.is_unspecified or address.is_multicast or address.is_loopback:
                 continue
-            tls_name = _hub_tls_name(mac)
+            tls_name = hub_tls_name(mac)
             dhcp.setdefault(tls_name, {})[mac] = _HubCandidate(
                 str(address), DEFAULT_PORT, tls_name, default_pad_name(mac), mac
             )
@@ -836,31 +836,40 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self._discovery.get(CONF_HOST)
                     or user_input.get(CONF_HOST, original.get(CONF_HOST, ""))
                 ).strip()
-                tls_name, expected_target = self._manual_hub_identity(
-                    host,
-                    str(
-                        self._discovery.get(CONF_TLS_HOSTNAME)
-                        or user_input.get(CONF_TLS_HOSTNAME)
-                        or original.get(CONF_TLS_HOSTNAME, "")
-                    ).strip(),
+                port = int(
+                    self._discovery.get(CONF_PORT)
+                    or details.get(CONF_PORT, original.get(CONF_PORT, DEFAULT_PORT))
                 )
+                if not host or not 1 <= port <= 65535:
+                    raise ValueError("invalid PAD identity")
+                expected_target = self._discovery.get(CONF_TLS_TARGET_ID)
+                expected_pin = None
+                tls_name = self._discovery.get(CONF_TLS_HOSTNAME)
+                if not tls_name:
+                    try:
+                        address = ip_address(host)
+                    except ValueError:
+                        tls_name = normalize_tls_hostname(host)
+                    else:
+                        if address.is_unspecified or address.is_multicast:
+                            raise ValueError("invalid hub address")
+                        tls_name = original.get(CONF_TLS_HOSTNAME)
+                        if not tls_name:
+                            (
+                                expected_target,
+                                expected_pin,
+                            ) = await async_read_hub_certificate(address, port)
+                            tls_name = hub_tls_name(expected_target)
                 self._connection = {
                     CONF_HOST: host,
-                    CONF_PORT: int(
-                        self._discovery.get(CONF_PORT)
-                        or details.get(CONF_PORT, original.get(CONF_PORT, DEFAULT_PORT))
-                    ),
+                    CONF_PORT: port,
                     CONF_TLS_HOSTNAME: tls_name,
                 }
-                if (
-                    not self._connection[CONF_HOST]
-                    or not 1 <= self._connection[CONF_PORT] <= 65535
-                ):
-                    raise ValueError("invalid PAD identity")
                 candidate = await self._async_probe_approval_endpoint()
-                expected_target = expected_target or self._discovery.get(
-                    CONF_TLS_TARGET_ID
-                )
+                if expected_pin and candidate[CONF_TLS_SPKI_SHA256] != expected_pin:
+                    raise WorltyPinMismatchError(
+                        "Hub public key changed during discovery"
+                    )
                 if expected_target and candidate[CONF_TLS_TARGET_ID] != expected_target:
                     raise WorltyPinMismatchError(
                         "PAD TLS hardware identity does not match the selected hub"
@@ -911,7 +920,7 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     raise ValueError("new TLS key requires a fresh PAD approval")
                 self._resume_generation = generation or None
                 self._pending_rebind = rebind
-            except WorltyPinMismatchError:
+            except (WorltyPinMismatchError, WorltyIdentityMismatchError):
                 errors["base"] = "pin_mismatch"
             except (WorltyConnectionError, TimeoutError) as err:
                 timeout = isinstance(err, TimeoutError) or isinstance(
@@ -939,7 +948,6 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else vol.Required(CONF_HOST)
             )
             schema[host_key] = str
-            schema[vol.Optional(CONF_TLS_HOSTNAME)] = str
             port_default = (self._reauth_original_data or {}).get(
                 CONF_PORT, DEFAULT_PORT
             )
@@ -993,29 +1001,6 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 ) from err
             self._connection.update({CONF_HOST: host, CONF_PORT: port})
             return candidate
-
-    def _manual_hub_identity(self, host: str, hint: str) -> tuple[str, str | None]:
-        """Resolve a certificate name without requiring hostname resolution for an IP."""
-        if hint:
-            if mac := _hardware_id(hint):
-                return _hub_tls_name(mac), mac
-            return normalize_tls_hostname(hint), None
-        try:
-            address = ip_address(host)
-        except ValueError:
-            return normalize_tls_hostname(host), None
-
-        matches = {
-            mac
-            for info in self._cached_dhcp()
-            if str(info.ip) == str(address) and (mac := _dhcp_hub_id(info))
-        }
-        if len(matches) != 1:
-            raise ValueError(
-                "Enter the hub hostname or hardware ID to verify this address"
-            )
-        (mac,) = matches
-        return _hub_tls_name(mac), mac
 
     async def async_step_confirm_rebind(self, user_input: dict[str, Any] | None = None):
         """Require explicit administrator action when the TLS key changes."""

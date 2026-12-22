@@ -37,6 +37,11 @@ _MDNS_HOSTNAME_PATTERN = re.compile(
 )
 
 
+def hub_tls_name(mac: str) -> str:
+    """Derive the factory certificate name from a verified-format hardware ID."""
+    return f"worlty-{mac[-6:].lower()}.local"
+
+
 def normalize_tls_hostname(value: str) -> str:
     """Return a canonical DNS hostname suitable for SNI and SAN validation."""
     hostname = value.strip().rstrip(".").lower()

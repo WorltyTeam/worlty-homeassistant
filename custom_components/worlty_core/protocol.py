@@ -9,9 +9,11 @@ import json
 import logging
 import re
 import secrets
+import ssl
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
+from ipaddress import IPv4Address, IPv6Address
 from typing import Any
 
 from aiohttp import (
@@ -53,6 +55,7 @@ from .errors import (
 from .identity import WorltyClientIdentity
 from .tls import (
     create_worlty_tls_context,
+    hub_tls_name,
     normalize_tls_hostname,
     validate_peer_leaf,
     verified_peer_identity,
@@ -296,6 +299,41 @@ async def _open_verified(
                 await _close_probe_websocket(websocket)
             else:
                 await websocket.close()
+
+
+async def async_read_hub_certificate(
+    address: IPv4Address | IPv6Address, port: int
+) -> tuple[str, str]:
+    """Read a CA-verified identity hint before opening a hostname-verified WSS session."""
+    context = await asyncio.to_thread(create_worlty_tls_context)
+    # This dedicated socket only reads the leaf. Its DNS name must agree with
+    # the device URI, and the normal WSS handshake must verify the same key.
+    context.check_hostname = False
+    try:
+        async with asyncio.timeout(5):
+            _, writer = await asyncio.open_connection(str(address), port, ssl=context)
+            try:
+                peer = writer.get_extra_info("ssl_object")
+                target, pin = verified_peer_identity(peer.getpeercert(binary_form=True))
+                expected = hub_tls_name(target)
+                if ("DNS", expected) not in peer.getpeercert().get(
+                    "subjectAltName", ()
+                ):
+                    raise WorltyIdentityMismatchError(
+                        "Hub certificate name and device ID disagree"
+                    )
+                return target, pin
+            finally:
+                writer.close()
+                with suppress(OSError, TimeoutError):
+                    async with asyncio.timeout(1):
+                        await writer.wait_closed()
+    except ssl.SSLCertVerificationError as err:
+        raise WorltyIdentityMismatchError(
+            "Hub certificate verification failed"
+        ) from err
+    except OSError as err:
+        raise WorltyConnectionError("Hub identity lookup failed") from err
 
 
 async def async_probe_device(

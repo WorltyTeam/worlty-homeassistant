@@ -1,5 +1,15 @@
 # 변경 내역
 
+## v2.0.13 · 2026-12-22
+
+월티 허브가 자동으로 검색되지 않아도 **IP 주소만 입력해 연결**할 수 있습니다. MAC 주소 입력란을 없앴습니다.
+
+월티 앱에서 **HA 연결 등록**을 열고, Home Assistant에서 허브의 IP 주소를 입력한 뒤 앱에서 요청을 승인하세요.
+
+업데이트한 뒤에는 Home Assistant를 재시작해 주세요. 기존 연결과 엔티티 ID, 설정은 유지됩니다.
+
+[설치·연결 안내](https://github.com/WorltyTeam/worlty-homeassistant#readme) · [버전별 변경 내역](https://github.com/WorltyTeam/worlty-homeassistant/blob/release/2.0.0/CHANGELOG.md)
+
 ## v2.0.12 · 2026-11-29
 
 - 통합구성요소를 수동으로 추가할 때 검색된 월티 허브를 목록에서 선택할 수 있습니다. 주소 직접 입력도 사용할 수 있습니다.

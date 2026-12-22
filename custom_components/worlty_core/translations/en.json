@@ -38,12 +38,10 @@
         "title": "Connect Worlty Hub",
         "description": "Open Home Assistant registration in the Worlty app. Continue and approve the request in the app to view and control the devices connected to {name} in Home Assistant.",
         "data": {
-          "host": "Worlty Hub address",
-          "tls_hostname": "Hub identifier"
+          "host": "Worlty Hub address"
         },
         "data_description": {
-          "host": "Enter the hub’s IP or .local address, such as 192.0.2.10 or worlty-c3d4e5.local.",
-          "tls_hostname": "When connecting by IP, enter the hub’s MAC address in uppercase if Home Assistant did not find the hub. For example, 02A1B2C3D4E5. You can also enter the hub’s .local address."
+          "host": "Enter the hub’s IP or .local address, such as 192.0.2.10 or worlty-c3d4e5.local."
         },
         "sections": {
           "connection_details": {
