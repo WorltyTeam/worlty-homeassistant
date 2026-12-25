@@ -9,7 +9,7 @@
   <img src="https://raw.githubusercontent.com/WorltyTeam/worlty-homeassistant/v2.0.14/assets/badges/home-assistant.svg" alt="Home Assistant 2026.9.2 이상">
 </p>
 
-[버전별 변경 내역](https://github.com/WorltyTeam/worlty-homeassistant/blob/release/2.0.0/CHANGELOG.md)
+[버전별 변경 내역](https://github.com/WorltyTeam/worlty-homeassistant/blob/main/CHANGELOG.md)
 
 | 클래식 패드 | 월티 허브 |
 | :---: | :---: |
