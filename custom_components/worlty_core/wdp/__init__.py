@@ -14,7 +14,7 @@ from .generated_external_platform import (
     CAPABILITY_BY_ID,
 )
 
-WDP_SOURCE_SHA = "2f6025df7d8780b8c3cf5b5625b5d01750737e9a"
+WDP_SOURCE_SHA = "a82cbef75f4247a0f64d48d82e3b5158a0c3971d"
 
 __all__ = [
     "encode_local_auth_transcript",

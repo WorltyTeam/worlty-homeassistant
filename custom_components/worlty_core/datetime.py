@@ -2,7 +2,8 @@
 
 from homeassistant.components.datetime import DateTimeEntity
 
-from .input_entity import WorltyInputEntity, setup_input_platform
+from .entity import setup_entry_platform
+from .input_entity import WorltyInputEntity
 
 
 class WorltyInputDateTime(WorltyInputEntity, DateTimeEntity):
@@ -16,6 +17,9 @@ class WorltyInputDateTime(WorltyInputEntity, DateTimeEntity):
 
 async def async_setup_entry(hass, entry, async_add_entities):
     """Set up entities for the configured device protocol."""
-    setup_input_platform(
-        entry, async_add_entities, platform="datetime", factory=WorltyInputDateTime
+    setup_entry_platform(
+        entry,
+        async_add_entities,
+        platform="datetime",
+        input_factory=WorltyInputDateTime,
     )

@@ -22,6 +22,7 @@ from .const import (
     CONF_TLS_HOSTNAME,
     CONF_TLS_TARGET_ID,
     DOMAIN,
+    HUB_REAUTH_RELOAD_ENTRY,
     PLATFORMS,
     PROTOCOL_V1,
     PROTOCOL_V2,
@@ -109,7 +110,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             finally:
                 _remove_runtime_registration(hass, entry)
 
-    entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+    applied_config = (entry.data, entry.options)
+
+    async def reload_if_config_changed(
+        hass: HomeAssistant, updated_entry: ConfigEntry
+    ) -> None:
+        """Reload for connection or options changes, not discovery bookkeeping."""
+        if (
+            HUB_REAUTH_RELOAD_ENTRY.get() != updated_entry.entry_id
+            and (updated_entry.data, updated_entry.options) != applied_config
+        ):
+            await hass.config_entries.async_reload(updated_entry.entry_id)
+
+    entry.async_on_unload(entry.add_update_listener(reload_if_config_changed))
     entry.async_on_unload(hass.async_add_shutdown_job(HassJob(runtime.async_stop)))
     if address != tuple(
         entry.data.get(key) for key in (CONF_HOST, CONF_PORT, CONF_TLS_HOSTNAME)
@@ -148,11 +161,6 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             entry, data={**entry.data, CONF_PROTOCOL: PROTOCOL_V2}, version=2
         )
     return True
-
-
-async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Reload the config entry after its options change."""
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 def _remove_runtime_registration(hass: HomeAssistant, entry: ConfigEntry) -> None:

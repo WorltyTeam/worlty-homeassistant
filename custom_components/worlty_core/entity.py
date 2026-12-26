@@ -23,7 +23,7 @@ from .model import (
     WorltyResource,
     provider_entity_unique_id,
 )
-from .naming import device_display_name
+from .naming import device_display_name, hub_entity_name
 from .runtime import WorltyRuntime
 from .wdp import LOCALIZATION_REGISTRY
 
@@ -41,20 +41,51 @@ _LOCALIZED_KEYS = {
 }
 
 
+class SupportedOptions(list[str]):
+    """Show current choices while accepting aliases in HA service validation."""
+
+    def __init__(self, visible: list[str], aliases: set[str]) -> None:
+        """Keep compatibility aliases out of the displayed list."""
+        super().__init__(visible)
+        self._aliases = aliases
+
+    def __contains__(self, option: object) -> bool:
+        """Accept a visible choice or a supported service alias."""
+        return super().__contains__(option) or (
+            isinstance(option, str) and option in self._aliases
+        )
+
+
 class WorltyEntity(Entity):
     """Base class for one Worlty hub Device API entity."""
 
     _attr_should_poll = False
 
-    def __init__(self, runtime: WorltyRuntime, resource_id: str) -> None:
-        """Retain the resource ID and initial platform and build the HA unique ID."""
+    def __init__(
+        self,
+        runtime: WorltyRuntime,
+        resource_id: str,
+        *,
+        capability: int | None = None,
+        mode: int | None = None,
+        domain: str | None = None,
+    ):
+        """Keep the registration that created this entity for future catalog checks."""
         self.runtime = runtime
         self.resource_id = resource_id
-        resource = runtime.model.entities.get(resource_id)
-        self._platform = resource.platform if resource is not None else None
+        resource = self.resource
+        if not domain and resource:
+            domain = next(
+                (p for p, c, m in resource.projections if (c, m) == (capability, mode)),
+                None,
+            )
+        self._registration = (domain, capability, mode)
         self._attr_unique_id = provider_entity_unique_id(
             pad_id=str(runtime.entry.data["device_id"]),
             resource_id=resource_id,
+            capability_id=capability,
+            mode=mode,
+            action=domain == "button",
         )
         self._remove_listener: Callable[[], None] | None = None
 
@@ -68,19 +99,23 @@ class WorltyEntity(Entity):
         """Determine availability from the connection and resource state."""
         resource = self.resource
         return (
-            self.runtime.connected
+            self.runtime.presenting
             and resource is not None
             and self.runtime.model.resource_available(resource)
         )
 
     @property
     def has_entity_name(self) -> bool:
-        """Let HA add device context only for legacy functional default names.
-
-        HA may still add device context to a complete alias under its own naming
-        policy. This integration never prefixes a complete firmware name itself.
-        """
-        return self._complete_name() is None
+        """Use HA device context for main controls and shortened feature labels."""
+        complete = self._complete_name()
+        if complete is None:
+            return True
+        if contentful_name(self.resource.metadata.get("name")):
+            return False
+        domain, cap, mode = self._registration
+        if cap is not None and domain != "valve" and mode is None:
+            return False
+        return self.name != complete
 
     def _complete_name(self) -> str | None:
         """Prefer the derived firmware name, then a contentful legacy alias."""
@@ -92,9 +127,26 @@ class WorltyEntity(Entity):
         ) or contentful_name(resource.metadata.get("name"))
 
     @property
-    def name(self) -> str:
-        """Return the firmware name or legacy function label for HA to present."""
-        return self._entity_name()
+    def name(self) -> str | None:
+        """Return the default name part without changing HA's registry override."""
+        label = self._entity_name()
+        r = self.resource
+        domain, capability, _ = self._registration
+        if not r or capability is not None and domain != "valve":
+            return label
+        model = self.runtime.model
+        device = model.devices.get(r.device_id)
+        part = hub_entity_name(
+            r, device, domain, label, self.runtime.hass.config.language
+        )
+        if part is None and any(
+            peer != self.resource_id
+            and model.entities[peer].entity_type == r.entity_type
+            and model.entities[peer].entity_class == r.entity_class
+            for peer in model.children.get(r.device_id, ())
+        ):
+            return label
+        return part
 
     def _entity_name(self) -> str:
         """Resolve the entity alias or translated name with its literal suffix."""
@@ -141,15 +193,13 @@ class WorltyEntity(Entity):
         parent = device_registry.async_get_device_by_identifier(
             (DOMAIN, pad_id), self.runtime.entry.entry_id
         )
-        device_info = DeviceInfo(
+        return DeviceInfo(
             identifiers=identifiers,
             name=name,
             manufacturer=str(source.get("manufacturer") or "Worlty"),
             model=str(source.get("model") or "월티 허브"),
+            **({"via_device_id": parent.id} if parent is not None else {}),
         )
-        if parent is not None:
-            device_info["via_device_id"] = parent.id
-        return device_info
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -178,12 +228,9 @@ class WorltyEntity(Entity):
 
     def _is_current_projection(self) -> bool:
         """Check that the resource remains visible on this entity's platform."""
-        resource = self.resource
         return (
-            resource is not None
-            and resource.visible
-            and resource.enabled
-            and resource.platform == self._platform
+            self.resource is not None
+            and self._registration in self.resource.projections
         )
 
     async def async_will_remove_from_hass(self) -> None:
@@ -227,38 +274,40 @@ def setup_entry_platform(
     async_add_entities: AddEntitiesCallback,
     *,
     platform: str,
-    factory: Callable[[WorltyRuntime, str], WorltyEntity],
+    factory: Callable | None = None,
+    input_factory: Callable | None = None,
+    mode_factory: Callable | None = None,
 ) -> None:
-    """Register current resources and subscribe to later catalog additions."""
-    runtime: WorltyRuntime = entry.runtime_data
-    known = {
-        resource.entity_id for resource in runtime.resources_for_platform(platform)
-    }
-    async_add_entities(factory(runtime, entity_id) for entity_id in sorted(known))
+    """Track additions once per domain. Existing entity listeners handle removals."""
+    runtime = entry.runtime_data
+    known = {}
 
-    def model_changed(change: WorltyModelChange) -> None:
-        """Register newly visible resources on this platform."""
-        for entity_id in change.removed | change.retyped | change.deactivated:
-            resource = runtime.model.entities.get(entity_id)
-            if entity_id in known and (
-                entity_id in change.deactivated
-                or resource is None
-                or resource.platform != platform
-            ):
-                known.discard(entity_id)
-        new_ids = [
-            entity_id
-            for entity_id in change.added | change.retyped | change.activated
-            if entity_id not in known
-            and (resource := runtime.model.entities.get(entity_id)) is not None
-            and resource.platform == platform
-            and resource.visible
-            and resource.enabled
-        ]
-        if new_ids:
-            known.update(new_ids)
-            async_add_entities(
-                factory(runtime, entity_id) for entity_id in sorted(new_ids)
-            )
+    def update(ids):
+        additions = []
+        for ident in sorted(ids):
+            resource = runtime.model.entities.get(ident)
+            old = known.pop(ident, ())
+            if not resource:
+                continue
+            for registration in resource.projections:
+                domain, cap, mode = registration
+                if domain != platform:
+                    continue
+                known.setdefault(ident, set()).add(registration)
+                if registration in old:
+                    continue
+                if mode is not None:
+                    additions.append(mode_factory(runtime, ident, mode))
+                elif cap is not None and input_factory:
+                    additions.append(input_factory(runtime, ident, cap))
+                else:
+                    additions.append(factory(runtime, ident))
+        if additions:
+            async_add_entities(additions)
 
-    entry.async_on_unload(runtime.add_model_listener(model_changed))
+    update(runtime.model.entities)
+    entry.async_on_unload(
+        runtime.add_model_listener(
+            lambda change: update(change.catalog) if change.catalog else None
+        )
+    )

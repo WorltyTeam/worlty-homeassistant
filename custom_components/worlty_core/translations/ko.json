@@ -3,8 +3,8 @@
   "config": {
     "step": {
       "registration_unavailable": {
-        "title": "월티 앱에서 HA 연결 등록 열기",
-        "description": "{name}이(가) 등록 연결을 받지 않았습니다. 월티 앱에서 이 허브의 **HA 연결 등록**을 연 뒤 다시 시도하세요.",
+        "title": "월티 앱에서 연결 열기",
+        "description": "{name}이(가) 등록 연결을 받지 않았습니다. 월티 앱의 **기기와 서비스 연결 > Home Assistant**에서 이 허브를 선택하고, **새 연결 > 연결하기**를 누른 뒤 다시 시도하세요.",
         "menu_options": {
           "retry_registration": "다시 시도"
         }
@@ -29,19 +29,19 @@
       },
       "hub": {
         "title": "월티 허브 선택",
-        "description": "월티 앱에서 HA 연결 등록을 열고, 연결할 허브를 선택하세요.",
+        "description": "월티 앱의 **기기와 서비스 연결 > Home Assistant**에서 허브를 고르고 **새 연결 > 연결하기**를 누르세요. 그다음 여기에서 같은 허브를 선택하세요.",
         "data": {
           "hub": "월티 허브"
         }
       },
       "approval": {
         "title": "월티 허브 연결",
-        "description": "월티 앱에서 HA 연결 등록을 열어 주세요. 계속한 뒤 앱에서 요청을 승인하면 {name}에 연결된 기기를 Home Assistant에서도 확인하고 제어할 수 있습니다.",
+        "description": "월티 앱의 **기기와 서비스 연결 > Home Assistant**에서 이 허브를 선택하고 **새 연결 > 연결하기**를 누르세요. 여기에서 계속한 뒤 앱의 **연결 허용**을 누르면 {name}에 연결된 기기를 Home Assistant에서도 확인하고 제어할 수 있습니다.",
         "data": {
           "host": "월티 허브 주소"
         },
         "data_description": {
-          "host": "허브의 IP 주소 또는 .local 주소를 입력하세요. 예: 192.0.2.10 또는 worlty-c3d4e5.local"
+          "host": "허브의 IP 주소나 .local 주소를 입력하세요(예시 192.0.2.10 또는 worlty-c3d4e5.local). 기본 포트로 연결할 때는 주소만 입력하면 됩니다."
         },
         "sections": {
           "connection_details": {
@@ -51,7 +51,7 @@
               "binding_generation": "연결 복구 번호"
             },
             "data_description": {
-              "port": "별도로 바꾸지 않았다면 기본값을 사용하세요.",
+              "port": "별도로 바꾼 포트가 없다면 이 칸을 비워 두거나 기본값을 그대로 두세요.",
               "binding_generation": "기존 연결을 복구할 때만 사용합니다. 별도로 안내받은 번호가 없다면 비워 두세요."
             }
           }
@@ -81,7 +81,7 @@
       },
       "approval_unconfirmed": {
         "title": "승인 상태 확인",
-        "description": "{name}의 승인 결과를 받지 못했습니다. 월티 앱에서 이 허브의 HA 연결 상태를 확인하세요. 연결이 승인되지 않았다면 등록 창을 열고 다시 시도하세요. 이미 승인됐다면 안내받은 연결 복구 번호를 입력할 수 있습니다.",
+        "description": "{name}의 승인 결과를 받지 못했습니다. 월티 앱의 **기기와 서비스 연결 > Home Assistant**에서 이 허브의 연결 상태를 확인하세요. 승인되지 않았다면 **새 연결 > 연결하기**를 누른 뒤 다시 시도하세요. 이미 승인했다면 안내받은 연결 복구 번호를 입력하세요.",
         "menu_options": {
           "retry_registration": "등록이 안 됐으면 다시 시도",
           "recover_registration": "연결 복구 번호 입력"
@@ -116,6 +116,10 @@
       "authentication_failed": "연결 설정을 확인하지 못했습니다. 월티 앱에서 기기를 확인한 뒤 다시 시도하세요.",
       "cannot_connect": "기기에 연결하지 못했습니다. 전원과 네트워크 연결을 확인한 뒤 다시 시도하세요.",
       "invalid_input": "연결 정보가 올바르지 않습니다. 입력한 값을 확인하고 다시 시도하세요.",
+      "hub_entry_removed": "이 월티 허브 연결이 Home Assistant에서 삭제됐습니다. 연결을 다시 추가하려면 Worlty를 여세요.",
+      "hub_identity_unavailable": "이 Home Assistant의 기존 연결 정보를 찾을 수 없습니다. 기존 Worlty 항목을 유지하고, 연결 정보가 포함된 Home Assistant 백업을 복원한 뒤 다시 시도하세요. 백업이 없다면 월티 지원에 문의하세요.",
+      "hub_reauth_reload_failed": "허브의 연결 정보는 확인해 저장했지만 다시 불러오지 못했습니다. Worlty 연결을 유지한 채 통합 구성 요소 메뉴에서 다시 불러오기를 시도하세요.",
+      "hub_reauth_waiting": "허브의 연결 정보를 확인해 저장했습니다. 기기를 다시 사용하려면 연결과 상태 갱신이 완료될 때까지 기다려 주세요.",
       "reauth_successful": "연결 정보를 확인했습니다. 다시 사용할 수 있습니다.",
       "registration_not_open": "월티 앱에서 월티 허브의 Home Assistant 연결 등록을 연 뒤 다시 시도하세요."
     },
@@ -126,6 +130,13 @@
   },
   "options": {
     "step": {
+      "hub_replacement": {
+        "title": "교체한 기기 확인",
+        "description": "실제로 교체한 기기를 선택하세요. 확인하면 기존 엔티티와 자동화에서 이 기기를 다시 제어할 수 있습니다.",
+        "data": {
+          "replacement": "교체한 기기"
+        }
+      },
       "init": {
         "title": "클래식 패드 설정",
         "description": "Home Assistant에 표시할 항목을 선택하세요.\n\n- **기본**: 기기 제어, 센서, 루틴·타이머·자동 켜기/끄기 스위치\n- **고급**: 기본 항목에 시간·온도·보정값 등의 상세 설정 추가\n\n자동화에서 상세 설정을 사용하고 있다면 고급을 선택해 주세요.\n필터 잔여 시간과 타이머 숫자 설정은 월티 앱에서 변경할 수 있습니다.",
@@ -135,9 +146,12 @@
       }
     },
     "error": {
+      "hub_replacement_changed": "확인하는 동안 기기 정보나 연결 상태가 바뀌었습니다. 실제로 교체한 기기를 다시 확인해 주세요.",
       "invalid_mode": "표시 모드를 기본 또는 고급으로 선택해 주세요."
     },
     "abort": {
+      "hub_no_replacement": "현재 확인할 월티 허브 기기가 없습니다.",
+      "hub_replacement_changed": "확인하는 동안 기기 정보나 연결 상태가 바뀌었습니다. 실제로 교체한 기기를 다시 확인해 주세요.",
       "export_not_enabled": "이 화면에서 변경할 월티 허브 설정은 없습니다. 연결 설정은 월티 앱에서 확인해 주세요."
     }
   },
@@ -271,6 +285,20 @@
       }
     },
     "fan": {
+      "hub_ventilation": {
+        "state_attributes": {
+          "worlty_ventilation_mode": {"name": "환기 운전 모드"},
+          "worlty_fan_speed": {"name": "환기 풍량"},
+          "preset_mode": {
+            "state": {
+              "auto_mode": "자동 운전",
+              "eco_mode": "절전 운전",
+              "auto_speed": "자동 풍량",
+              "eco_speed": "절전 풍량"
+            }
+          }
+        }
+      },
       "airone": {
         "name": "에어원 {sub_id}"
       },
@@ -519,6 +547,57 @@
     }
   },
   "exceptions": {
+    "hub_invalid_control": {
+      "message": "이 기기에서 지원하는 값이나 모드를 선택해 주세요."
+    },
+    "hub_fan_conflict": {
+      "message": "풍량과 운전 모드를 동시에 설정할 수 없습니다. 하나만 선택해 주세요."
+    },
+    "hub_target_unavailable": {
+      "message": "지금은 이 기기를 제어할 수 없습니다. 기기의 연결 상태를 확인해 주세요."
+    },
+    "hub_control_forbidden": {
+      "message": "월티 허브에 제어 권한이 없습니다. 월티 앱에서 Home Assistant 연결 권한을 확인해 주세요."
+    },
+    "hub_control_source_unknown": {
+      "message": "기기의 출처를 확인할 수 없어 제어를 중단했습니다. 월티 허브에서 기기 상태가 다시 확인되면 제어할 수 있습니다."
+    },
+    "hub_control_source_changed": {
+      "message": "연결된 기기의 출처가 달라 제어를 중단했습니다. 실제로 기기를 교체했다면 Worlty 통합 구성 요소의 설정에서 확인하세요."
+    },
+    "hub_control_changed": {
+      "message": "요청을 기다리는 동안 기기 정보나 제어 권한이 변경되었습니다. 현재 기기 상태를 확인한 뒤 다시 시도해 주세요."
+    },
+    "hub_control_timeout": {
+      "message": "월티 허브가 시간 안에 응답하지 않아 요청 적용 여부를 확인할 수 없습니다. 요청을 다시 보내기 전에 기기의 현재 상태를 확인하세요."
+    },
+    "hub_control_send_timeout": {
+      "message": "요청을 보내기 전에 대기 시간이 초과되었습니다. 월티 허브와의 연결을 확인해 주세요."
+    },
+    "hub_control_delivery_unconfirmed": {
+      "message": "요청을 보내는 중이나 보낸 직후 연결이 끊겨 적용 여부를 확인할 수 없습니다. 요청을 다시 보내기 전에 기기의 현재 상태를 확인하세요."
+    },
+    "hub_control_unconfirmed": {
+      "message": "기기에 제어가 적용되었는지 확인할 수 없습니다. 기기의 현재 상태를 확인해 주세요."
+    },
+    "hub_control_mismatch": {
+      "message": "월티 허브의 응답을 확인할 수 없습니다. 기기의 현재 상태를 확인해 주세요."
+    },
+    "hub_control_busy": {
+      "message": "월티 허브가 다른 요청을 처리 중입니다. 잠시 후 다시 시도해 주세요."
+    },
+    "hub_control_failed": {
+      "message": "월티 허브가 제어 요청을 처리하지 못했습니다."
+    },
+    "fan_only_temperature": {
+      "message": "송풍 모드에서는 온도를 설정할 수 없습니다. 온도를 조절할 수 있는 모드를 선택해 주세요."
+    },
+    "gas_close_only": {
+      "message": "이 가스밸브는 닫기만 가능합니다."
+    },
+    "hub_disconnected": {
+      "message": "월티 허브와의 연결이 끊겨 요청을 보내지 못했습니다. 연결이 복구되면 다시 시도할 수 있습니다."
+    },
     "classic_authentication_failed": {
       "message": "클래식 패드의 연결 정보를 확인하지 못했습니다. 기기 주소와 액세스 토큰을 확인해 주세요."
     },

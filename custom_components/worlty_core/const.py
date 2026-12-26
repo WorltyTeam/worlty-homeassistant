@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Final
 
 from .wdp.generated_external_platform import INTEGRATION_CONTRACT_PROFILE
 
 DOMAIN: Final = "worlty_core"
+HUB_REAUTH_RELOAD_ENTRY: ContextVar[str | None] = ContextVar(
+    "worlty_hub_reauth_reload_entry", default=None
+)
 
 CONF_DEVICE_ID: Final = "device_id"
 CONF_PAD_NAME: Final = "pad_name"
@@ -30,6 +34,7 @@ LOCAL_PAIRING_PATH: Final = "/local/v1/pair"
 LOCAL_MAX_MESSAGE_BYTES: Final = 20 * 1024
 LOCAL_PERMISSION_DENIED: Final = 6
 LOCAL_FAILED_PRECONDITION: Final = 8
+LOCAL_SNAPSHOT_TOO_LARGE: Final = 26
 LOCAL_RESNAPSHOT_REQUIRED: Final = 27
 
 PLATFORMS: Final = (
@@ -37,10 +42,12 @@ PLATFORMS: Final = (
     "sensor",
     "light",
     "switch",
+    "button",
     "event",
     "fan",
     "climate",
     "cover",
+    "valve",
     "number",
     "select",
     "time",

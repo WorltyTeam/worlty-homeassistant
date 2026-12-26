@@ -3,7 +3,8 @@
 from homeassistant.components.date import DateEntity
 
 from .const import CONF_PROTOCOL, PROTOCOL_V1
-from .input_entity import WorltyInputEntity, setup_input_platform
+from .entity import setup_entry_platform
+from .input_entity import WorltyInputEntity
 
 
 class WorltyInputDate(WorltyInputEntity, DateEntity):
@@ -22,6 +23,6 @@ async def async_setup_entry(hass, entry, async_add_entities):
 
         await setup_v1(hass, entry, async_add_entities)
         return
-    setup_input_platform(
-        entry, async_add_entities, platform="date", factory=WorltyInputDate
+    setup_entry_platform(
+        entry, async_add_entities, platform="date", input_factory=WorltyInputDate
     )

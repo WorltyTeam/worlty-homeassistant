@@ -27,6 +27,10 @@ class WorltyAuthenticationError(WorltyError):
     """Hub rejection of the local client identity."""
 
 
+class WorltyClientIdentityUnavailableError(WorltyAuthenticationError):
+    """The existing HA pairing identity cannot be recovered from storage."""
+
+
 class WorltyIdentityMismatchError(WorltyAuthenticationError):
     """Verified server identity that differs from the selected hub."""
 

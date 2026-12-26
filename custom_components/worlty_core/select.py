@@ -2,8 +2,9 @@
 
 from homeassistant.components.select import SelectEntity
 
+from .entity import SupportedOptions, setup_entry_platform
 from .input import interphone_modes
-from .input_entity import WorltyInputEntity, setup_input_platform
+from .input_entity import WorltyInputEntity
 
 
 class WorltyInputSelect(WorltyInputEntity, SelectEntity):
@@ -18,16 +19,29 @@ class WorltyInputSelect(WorltyInputEntity, SelectEntity):
     @property
     def options(self):
         """Return selectable labels in the current language."""
-        return (
-            list(self.field.options(self.runtime.hass.config.language))
-            if self.field is not None
-            else []
-        )
+        field = self.field
+        if field is None:
+            return []
+        language = self.runtime.hass.config.language
+        aliases = field.option_aliases(language)
+        visible = [label for label in field.options(language) if label in aliases]
+        return SupportedOptions(visible, set(aliases))
 
     @property
     def current_option(self):
         """Return the selected value."""
         return self.value
+
+    @property
+    def extra_state_attributes(self):
+        """Expose the hub's stable enum value for language-independent conditions."""
+        attributes = super().extra_state_attributes
+        field, resource = self.field, self.resource
+        if field is not None and field.readable and resource is not None:
+            reported = resource.state.get("input", {}).get(str(self.capability_id))
+            if type(reported) is int:
+                attributes["worlty_reported_value"] = reported
+        return attributes
 
     async def async_select_option(self, option):
         """Forward the selected option as an input field write request."""
@@ -36,6 +50,6 @@ class WorltyInputSelect(WorltyInputEntity, SelectEntity):
 
 async def async_setup_entry(hass, entry, async_add_entities):
     """Set up entities for the configured device protocol."""
-    setup_input_platform(
-        entry, async_add_entities, platform="select", factory=WorltyInputSelect
+    setup_entry_platform(
+        entry, async_add_entities, platform="select", input_factory=WorltyInputSelect
     )

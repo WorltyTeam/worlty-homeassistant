@@ -57,7 +57,7 @@ class InputCapability:
     @property
     def readable(self) -> bool:
         """Check whether the descriptor permits reads."""
-        return bool(self.descriptor.get("ac", 0) & 1)
+        return self.capability_id != 50 and bool(self.descriptor.get("ac", 0) & 1)
 
     @property
     def writable(self) -> bool:
@@ -174,10 +174,14 @@ class InputCapability:
         }
         if values is None:
             values = list(defaults)
-        labels = _ENUM_LABELS.get(self.descriptor.get("ed"), {})
+        default_domain = 28 if self.capability_id == 33 else None
+        labels = _ENUM_LABELS.get(self.descriptor.get("ed", default_domain), {})
         labeled = []
         for value in values:
             localized = labels.get(value, {})
+            if self.capability_id == 72 and not localized:
+                labeled.append((str(value), value))
+                continue
             label = (
                 localized.get(language)
                 or localized.get("en")
@@ -189,6 +193,16 @@ class InputCapability:
         return {
             f"{label} ({value})" if counts[label] > 1 else label: value
             for label, value in labeled
+        }
+
+    def option_aliases(self, language: str) -> dict[str, int]:
+        """Accept existing option labels in either supported HA language."""
+        values: dict[str, set[int]] = {}
+        for locale in dict.fromkeys((language, "en", "ko")):
+            for label, value in self.options(locale).items():
+                values.setdefault(label, set()).add(value)
+        return {
+            label: wires.pop() for label, wires in values.items() if len(wires) == 1
         }
 
     def decode(self, value: Any, language: str) -> Any:
@@ -205,6 +219,10 @@ class InputCapability:
         if not _number(value):
             return None
         if vt == 2:
+            if self.capability_id == 32 and (
+                type(value) is not int or not 0 <= value <= self.maximum
+            ):
+                return None
             return value
         if type(value) is not int:
             return None
@@ -247,11 +265,18 @@ class InputCapability:
             raise ValueError("Capability is not writable")
         vt = self.value_type
         if vt == 1:
-            if type(value) is not bool:
-                raise ValueError("Switch value must be boolean")
+            choices = self.descriptor.get("ev")
+            if (
+                type(value) is not bool
+                or self.capability_id == 50
+                and not value
+                or choices is not None
+                and int(value) not in choices
+            ):
+                raise ValueError("Invalid boolean or momentary action")
             return int(value)
         if vt == 3:
-            options = self.options(language)
+            options = self.option_aliases(language)
             if not isinstance(value, str) or value not in options:
                 raise ValueError("Unsupported selection")
             return options[value]
@@ -285,7 +310,7 @@ class InputCapability:
             )
         if not _number(value) or not self.minimum <= value <= self.maximum:
             raise ValueError("Value is outside the declared range")
-        if vt in (4, 5, 6, 7) and int(value) != value:
+        if (vt in (4, 5, 6, 7) or self.capability_id == 32) and int(value) != value:
             raise ValueError("Integer value required")
         if vt == 7 and self.has_flag_limits and int(value) & ~self.flag_mask:
             raise ValueError("Unsupported flag bits")
@@ -297,7 +322,7 @@ class InputCapability:
                     raise ValueError("Value does not match the declared step")
             except InvalidOperation as err:
                 raise ValueError("Invalid numeric precision") from err
-        return int(value) if vt in (4, 5, 6, 7) else value
+        return int(value) if vt in (4, 5, 6, 7) or self.capability_id == 32 else value
 
 
 def _input_capability(
@@ -314,30 +339,99 @@ def _input_capability(
     return field if field.platform is not None else None
 
 
+def valid_light_aux_descriptor(capability_id: str, descriptor: dict[str, Any]) -> bool:
+    """Validate raw declarations before malformed fields can become controls."""
+    if capability_id not in ("32", "33", "72"):
+        return True
+    access = descriptor.get("ac")
+    value_type = descriptor.get("vt")
+    if (
+        type(access) is not int
+        or access not in (1, 2, 3)
+        or type(value_type) is not int
+    ):
+        return False
+    if capability_id == "32":
+        minimum = descriptor.get("mn", 0)
+        maximum = descriptor.get("mx")
+        step = descriptor.get("st", 1)
+        return (
+            value_type == 2
+            and "un" not in descriptor
+            and type(minimum) is int
+            and type(maximum) is int
+            and type(step) is int
+            and 0 <= minimum <= maximum <= 2**53 - 1
+            and maximum > 0
+            and 0 < step <= 2**53 - 1
+        )
+
+    if value_type != 3:
+        return False
+    if capability_id == "72":
+        if access == 2 or descriptor.keys() - {"vt", "ac", "ev"}:
+            return False
+        allowed = {option["value"] for option in CAPABILITY_BY_ID[72]["values"]}
+    else:
+        # Capability 33 has exactly one WDP enum domain. An omitted ed uses it.
+        if type(descriptor.get("ed", 28)) is not int or descriptor.get("ed", 28) != 28:
+            return False
+        allowed = _ENUM_LABELS[28]
+    values = descriptor.get("ev")
+    return (
+        isinstance(values, list)
+        and 0 < len(values) <= len(allowed)
+        and all(type(value) is int and value in allowed for value in values)
+        and len(set(values)) == len(values)
+    )
+
+
 def input_capability(resource: Any, capability_id: int) -> InputCapability | None:
-    """Find one current field without constructing unrelated field objects."""
-    if resource.entity_type != 7:
+    """Find a supported field for an Input or a light's auxiliary controls."""
+    if capability_id == 73 or capability_id not in resource.capabilities:
         return None
-    for declared_id in resource.capabilities:
-        if declared_id == capability_id:
-            return _input_capability(
-                declared_id, resource.overrides.get(str(declared_id), {})
-            )
+    key = str(capability_id)
+    descriptor = resource.overrides.get(key, {})
+    field = _input_capability(capability_id, descriptor)
+    if resource.entity_type == 7:
+        if capability_id == 50 and (
+            resource.entity_class != 11
+            or field is None
+            or field.value_type != 1
+            or not field.writable
+            or 1 not in descriptor.get("ev", (1,))
+        ):
+            return None
+        return field
+    if resource.entity_type == 8 and resource.entity_class == 1:
+        return (
+            field
+            if capability_id == 13 and field is not None and field.value_type == 1
+            else None
+        )
+    if resource.entity_type != 3 or field is None:
+        return None
+    if key in ("32", "33", "72"):
+        return field if valid_light_aux_descriptor(key, descriptor) else None
+    if (
+        capability_id == 54
+        and field.value_type == 2
+        and not field.writable
+        and field.unit == "K"
+    ):
+        return field
     return None
 
 
 def input_capabilities(resource: Any) -> dict[int, InputCapability]:
-    """Expose supported descriptor types and retain unknown raw data."""
-    if resource.entity_type != 7:
+    """Expose supported descriptor fields without inventing controls."""
+    if resource.entity_type not in (3, 7, 8):
         return {}
-    result = {}
-    for capability_id in resource.capabilities:
-        field = _input_capability(
-            capability_id, resource.overrides.get(str(capability_id), {})
-        )
-        if field is not None:
-            result[capability_id] = field
-    return result
+    return {
+        capability_id: field
+        for capability_id in resource.capabilities
+        if (field := input_capability(resource, capability_id)) is not None
+    }
 
 
 def interphone_modes(resource: Any) -> tuple[int, ...]:

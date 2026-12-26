@@ -4,20 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import re
 import secrets
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
-from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -37,8 +39,10 @@ from .const import (
     LOCAL_FAILED_PRECONDITION,
     LOCAL_PERMISSION_DENIED,
     LOCAL_RESNAPSHOT_REQUIRED,
+    LOCAL_SNAPSHOT_TOO_LARGE,
 )
 from .core_state import CoreStateError, restore_stored_state
+from .crypto import base64url_decode, base64url_encode
 from .device_sync import DeviceSyncReceiver
 from .errors import (
     WorltyAuthenticationError,
@@ -47,11 +51,20 @@ from .errors import (
     WorltyPinMismatchError,
     WorltyRequestError,
 )
-from .identity import WorltyClientIdentity, async_get_client_identity
-from .input import input_capabilities, interphone_modes
-from .model import WorltyModel, WorltyModelChange, WorltyResource, projected_entity_ids
+from .identity import async_get_client_identity
+from .input import input_capability, interphone_modes
+from .model import (
+    WorltyModel,
+    WorltyModelChange,
+    WorltyResource,
+    event_values,
+    projected_entity_ids,
+)
 from .naming import device_display_name
-from .protocol import MessageHandler, WorltyLocalClient
+from .protocol import (
+    WorltyLocalClient,
+    valid_binding_generation,
+)
 from .session import PadSession
 
 if TYPE_CHECKING:
@@ -59,8 +72,89 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 ModelListener = Callable[[WorltyModelChange], None]
+_SERIAL_PROVIDER_ID = 1
 _STORE_VERSION = 1
 _DEVICE_TRANSFER_TIMEOUT = 30.0
+_CONNECTION_GRACE_SECONDS = 60.0
+_CONTROL_ERROR_KEYS = {
+    str(LOCAL_PERMISSION_DENIED): "hub_control_forbidden",
+    "not_authorized": "hub_control_forbidden",
+    "10": "hub_control_busy",
+    "18": "hub_target_unavailable",
+    "29": "hub_control_unconfirmed",
+    "invalid_control": "hub_control_changed",
+    "control_target_changed": "hub_control_changed",
+    "timeout": "hub_control_timeout",
+    "send_timeout": "hub_control_send_timeout",
+    "control_delivery_unconfirmed": "hub_control_delivery_unconfirmed",
+    "sent_unconfirmed": "hub_control_unconfirmed",
+    "control_result_mismatch": "hub_control_mismatch",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _ControlResult:
+    """One verified item, captured before subsequent observations can change it."""
+
+    epoch: str
+    row: dict[str, Any] | None = None
+    error: str | None = None
+    valid: bool = True
+
+
+def _control_result(sync, epoch, target, item, before, payload):
+    """Correlate the single item and separate the terminal result from its state."""
+
+    error = payload.get("err")
+    if "err" in payload:
+        if (
+            not isinstance(error, dict)
+            or type(error.get("code")) is not int
+            or "rsn" in payload
+            or "d" in payload
+        ):
+            return None
+        row = error.get("item", item)
+    else:
+        reason = payload.get("rsn")
+        if reason not in (
+            "accepted",
+            "confirmed",
+            "confirmed_noop",
+            "failed",
+            "sent_unconfirmed",
+        ):
+            return None
+        data = payload.get("d")
+        if not isinstance(data, dict) or data.get("ep") != epoch:
+            return None
+        rows = data["st"].get("ent") if isinstance(data.get("st"), dict) else None
+        if not isinstance(rows, list) or len(rows) != 1:
+            return None
+        row = rows[0]
+        if (
+            not sync.valid_control_row(row)
+            or "err" in row
+            or row.get("rsn", reason) != reason
+        ):
+            return None
+    if not isinstance(row, dict) or any(row.get(k) != item[k] for k in ("rid", "id")):
+        return None
+    if error:
+        return _ControlResult(epoch, error=str(error["code"]))
+    observed = sync.control_observation(target, item, before, row)
+    if observed is None:
+        return _ControlResult(epoch, error="control_result_mismatch", valid=False)
+    observation, stale = observed
+    error = "sent_unconfirmed" if stale else None
+    if reason not in ("confirmed", "confirmed_noop"):
+        error = reason
+    return _ControlResult(epoch, observation, error, not stale)
+
+
+def invalid_control(key="hub_invalid_control"):
+    """Build the same translated validation error for hub services and UI actions."""
+    return ServiceValidationError(translation_domain=DOMAIN, translation_key=key)
 
 
 class WorltyRuntime:
@@ -73,7 +167,11 @@ class WorltyRuntime:
         self.coordinator: WorltyCoreCoordinator | None = None
         self.model = WorltyModel()
         self.connected = False
-        self.identity: WorltyClientIdentity | None = None
+        self._control_generation = 0
+        # Entities keep their last values for a short disconnection. Control and
+        # events always follow the actual connection above.
+        self.presenting = False
+        self._grace_timer: asyncio.TimerHandle | None = None
         self.pad_session: PadSession | None = None
         self._client: WorltyLocalClient | None = None
         self._connection_task: asyncio.Task[None] | None = None
@@ -87,6 +185,8 @@ class WorltyRuntime:
             f"{DOMAIN}.{entry.entry_id}.core_state",
             private=True,
         )
+        self._control_sources: dict[str, list[str]] = {}
+        self._stored_state: dict[str, Any] = {"control_sources": self._control_sources}
         self._device_sync = DeviceSyncReceiver(self.model)
         self._device_subscription_rid: str | None = None
         self._device_query_rid: str | None = None
@@ -96,23 +196,17 @@ class WorltyRuntime:
         self._device_resync_task: asyncio.Task[Any] | None = None
         self._device_reconnect = asyncio.Event()
         self._device_transfer_timeout: asyncio.TimerHandle | None = None
-        self._device_transfer_token: object | None = None
         self._device_subscription_error: WorltyAuthenticationError | None = None
         self._last_connection_error: dict[str, Any] | None = None
-        self._last_connection_error_stage: str | None = None
-        self._last_connection_error_at: str | None = None
+        self._last_connection_error_stage = self._last_connection_error_at = None
 
     def connection_diagnostics(self) -> dict[str, Any]:
         """Keep connection observations outside shared state and wire contracts."""
-        transport = (
-            self._client.connection_diagnostics() if self._client is not None else {}
-        )
+        transport = self._client.connection_diagnostics() if self._client else {}
         return {
-            "last_error": (
-                dict(self._last_connection_error)
-                if self._last_connection_error is not None
-                else None
-            ),
+            "last_error": self._last_connection_error.copy()
+            if self._last_connection_error
+            else None,
             "last_error_stage": self._last_connection_error_stage,
             "last_error_at": self._last_connection_error_at,
             "last_received_at": transport.get("last_received_at"),
@@ -183,15 +277,10 @@ class WorltyRuntime:
             )
         configured_scopes = self._configured_auth_scopes()
         binding_generation = self.entry.data.get(CONF_BINDING_GENERATION)
-        if (
-            not isinstance(binding_generation, str)
-            or not re.fullmatch(r"[0-9a-f]{16}", binding_generation)
-            or binding_generation == "0000000000000000"
-        ):
+        if not valid_binding_generation(binding_generation):
             raise WorltyAuthenticationError(
                 "stored binding generation is invalid; explicit registration is required"
             )
-        self.identity = identity
         session = async_get_clientsession(self.hass)
         self._client = WorltyLocalClient(
             session,
@@ -215,47 +304,31 @@ class WorltyRuntime:
             self._async_connection_loop(),
             f"worlty-core-{self.entry.entry_id}",
         )
-        wait_complete = False
         try:
-            done, _pending = await asyncio.wait(
-                {first_connection},
-                timeout=20.0,
+            async with asyncio.timeout(20):
+                await first_connection
+        except TimeoutError:
+            # The connection loop remains the sole owner of background retries.
+            _LOGGER.warning(
+                "설정 중 허브에 연결할 수 없습니다. 기존 연결 정보와 기기 상태를 유지합니다"
             )
-            if not done:
-                wait_complete = True
-                _LOGGER.warning(
-                    "설정 중 허브에 연결할 수 없습니다. "
-                    "인증된 HA 식별 정보와 로컬 투영 상태를 유지합니다"
-                )
-                return
-            await first_connection
-            wait_complete = True
+        except (Exception, asyncio.CancelledError):
+            await self.async_stop()
+            raise
         finally:
-            try:
-                if not wait_complete:
-                    await self.async_stop()
-            finally:
-                self._first_connection = None
-                if not first_connection.done():
-                    first_connection.cancel()
-                elif not first_connection.cancelled():
-                    # Consume late authentication errors when no caller is left waiting.
-                    first_connection.exception()
+            self._first_connection = None
 
     async def async_stop(self) -> None:
         """Stop reconnect tasks, listeners, and the local session."""
         self._stop.set()
         self._cancel_device_transfer_timeout()
-        if self._first_connection is not None and not self._first_connection.done():
+        if self._first_connection is not None:
             self._first_connection.cancel()
-        task = self._connection_task
-        self._connection_task = None
-        owned_tasks = tuple(self._owned_tasks)
-        tasks = tuple(
-            candidate
-            for candidate in (task, *owned_tasks)
-            if candidate is not None and candidate is not asyncio.current_task()
-        )
+        tasks = self._owned_tasks.copy()
+        if self._connection_task:
+            tasks.add(self._connection_task)
+            self._connection_task = None
+        tasks.discard(asyncio.current_task())
         for candidate in tasks:
             candidate.cancel()
         try:
@@ -288,267 +361,316 @@ class WorltyRuntime:
 
         return unsubscribe
 
-    def resources_for_platform(self, platform: str) -> list[WorltyResource]:
-        """Return visible resources for the requested HA platform."""
-        return self.model.resources_for_platform(platform)
+    def _control_source(self, resource: WorltyResource) -> list[str] | None:
+        """Use only a complete integration identity supplied by the verified hub."""
+        origin = self.model.devices.get(resource.device_id, {}).get("source", {})
+        owner, provider = origin.get("owner"), origin.get("provider_id")
+        instance, native = origin.get("instance_id"), origin.get("native_key")
+        if not (
+            type(owner) is int
+            and owner == 0
+            and type(provider) is int
+            and isinstance(instance, str)
+            and isinstance(native, str)
+        ):
+            return None
+        try:
+            decoded = base64url_decode(native)
+            if (
+                str(UUID(instance)) != instance
+                or not 1 <= len(decoded) <= 128
+                or base64url_encode(decoded) != native
+            ):
+                return None
+        except ValueError:
+            return None
+        return [
+            resource.device_id,
+            sha256(json.dumps([owner, provider, instance]).encode()).hexdigest(),
+            sha256(decoded).hexdigest(),
+        ]
 
-    @property
-    def device_epoch(self) -> str | None:
-        """Return the epoch; consumers discard old event cursors when it changes."""
-        return self._device_sync.epoch
+    def _control_source_available(self, resource: WorltyResource) -> bool:
+        """An established binding survives only a verified identity or group move."""
+        origin = self.model.devices.get(resource.device_id, {}).get("source", {})
+        if not resource.matches_origin(origin):
+            return False
+        bound = self._control_sources.get(resource.entity_id)
+        if not bound:
+            return True
+        source = self._control_source(resource)
+        return source is not None and source[1:] == bound[1:]
 
-    async def async_platform_request(
-        self,
-        *,
-        contract: str,
-        payload: dict[str, Any],
-        expected_contracts: frozenset[str],
-        on_update: MessageHandler | None = None,
-    ) -> dict[str, Any]:
-        """Send the generated platform contract through the active session."""
-        client = self._client
-        if client is None or not client.connected:
-            raise WorltyConnectionError("PAD is not connected")
-        return await client.async_platform_request(
-            contract=contract,
-            payload=payload,
-            timeout=8,
-            expected_contracts=expected_contracts,
-            on_update=on_update,
+    def _save_sources(self, updates):
+        if updates:
+            self._control_sources.update(updates)
+            self._store.async_delay_save(lambda: self._stored_state, 1)
+
+    def _source_changes(self, parents):
+        """Classify each changed source against the same pre-update parents."""
+        model = self.model
+        for parent in parents:
+            ids = model.children.get(parent)
+            if not ids:
+                continue
+            source = self._control_source(model.entities[next(iter(ids))])
+            if not source:
+                continue
+            device = model.devices[parent]
+            candidates = {
+                i: self._control_sources.get(i)
+                for i in ids
+                if not model.uncertain(model.entities[i])
+            }
+            group = {}
+            if (
+                self._control_sources
+                and device["source"]["provider_id"] == _SERIAL_PROVIDER_ID
+            ):
+                # A different native ID requires two known, distinct prior parents.
+                for member in device["members"]:
+                    ident = member.get("eid") if isinstance(member, dict) else None
+                    old = candidates.get(ident) if isinstance(ident, str) else None
+                    if old and old[1] == source[1] and old[0] != parent:
+                        group[ident] = old[0]
+            merged = len(set(group.values())) > 1
+            for ident, old in candidates.items():
+                if old != source:
+                    safe = not old or old[1:] == source[1:] or merged and ident in group
+                    yield ident, source, safe
+
+    def _remember_control_sources(
+        self, change: WorltyModelChange, *, full: bool
+    ) -> None:
+        """Publish proven bindings as one storage change."""
+        model = self.model
+        if not (change.catalog or change.updated_devices or full and change.all_ids):
+            return
+        parents = (
+            model.children
+            if full
+            else change.updated_devices
+            | {
+                model.entities[k].origin[0]
+                for k in change.catalog
+                if k in model.entities
+            }
         )
+        updates = {i: src for i, src, safe in self._source_changes(parents) if safe}
+        self._save_sources(updates)
+
+    def control_source_replacements(
+        self, resource_id: str | None = None
+    ) -> dict[str, list[str]]:
+        """Offer confirmation for live actions and events, never sibling sensors."""
+        if not self.connected:
+            return {}
+        model = self.model
+        parents = model.children
+        if resource_id is not None:
+            if resource_id not in model.entities:
+                return {}
+            parents = [model.entities[resource_id].device_id]
+        result = {}
+        for ident, source, safe in self._source_changes(parents):
+            r = model.entities[ident]
+            if safe or not model.resource_available(r):
+                continue
+            if r.entity_type == 5:
+                eligible = self._has_scope("observe") and event_values(r)
+            else:
+                eligible = (
+                    r.platform not in ("sensor", "binary_sensor", None)
+                    and self._has_scope("control")
+                    and r.writes
+                )
+            if eligible:
+                result[ident] = source
+        return result
+
+    def async_confirm_control_source(self, resource_id: str, source: list[str]) -> bool:
+        """Bind only the replacement still present at confirmation."""
+        current = self.control_source_replacements(resource_id).get(resource_id)
+        if not current or current != source:
+            return False
+        self._save_sources({resource_id: current})
+        return True
 
     async def async_set_state(self, resource_id: str, state: dict[str, Any]) -> None:
         """Preserve the entity write batch and per-item RIDs until confirmation."""
-        self._require_scope("control")
-        resource = self.model.entities.get(resource_id)
-        if not self.connected or resource is None:
-            raise WorltyRequestError("resource_unavailable", resource_id)
+        # Validate state commands before reporting an unavailable target.
+        resource = self._control_resource(resource_id, require_available=False)
         try:
             cp = self._device_sync.control_cp(resource, state)
         except ValueError as err:
-            raise WorltyRequestError("invalid_control", str(err)) from err
-        await self._async_confirm_control(resource_id, cp)
+            raise invalid_control() from err
+        await self._async_confirm_control(resource, cp)
 
     async def async_set_input_value(
         self, resource_id: str, capability_id: int, value: Any
     ) -> None:
         """Use the current descriptor and the confirmed Device control path."""
-        self._require_scope("control")
-        resource = self.model.entities.get(resource_id)
-        if (
-            not self.connected
-            or resource is None
-            or not self.model.resource_available(resource)
-        ):
-            raise WorltyRequestError("resource_unavailable", resource_id)
-        field = input_capabilities(resource).get(capability_id)
+        resource = self._control_resource(resource_id)
+        field = input_capability(resource, capability_id)
         if field is None:
-            raise WorltyRequestError("invalid_control", "Unknown input capability")
+            raise invalid_control()
         try:
             wire_value = field.encode(value, self.hass.config.language)
         except ValueError as err:
-            raise WorltyRequestError("invalid_control", str(err)) from err
-        key = str(capability_id)
-        if field.value_type == 9:
-            await self._async_confirm_control(
-                resource_id, {}, {key: wire_value}, require_readback=field.readable
-            )
-        else:
-            await self._async_confirm_control(
-                resource_id, {key: wire_value}, require_readback=field.readable
-            )
+            raise invalid_control() from err
+        await self._async_confirm_control(
+            resource, {str(capability_id): wire_value}, text=field.value_type == 9
+        )
 
     async def async_set_interphone_mode(
         self, resource_id: str, mode: int, enabled: bool
     ) -> None:
         """Select a supported mode or atomically clear only that selection."""
-        self._require_scope("control")
-        resource = self.model.entities.get(resource_id)
-        if (
-            not self.connected
-            or resource is None
-            or not self.model.resource_available(resource)
-        ):
-            raise WorltyRequestError("resource_unavailable", resource_id)
+        resource = self._control_resource(resource_id)
         if (
             type(mode) is not int
             or mode not in interphone_modes(resource)
             or type(enabled) is not bool
         ):
-            raise WorltyRequestError("invalid_control", "Unsupported interphone mode")
-        await self._async_confirm_control(
-            resource_id,
-            {"26": mode},
-            contract="PadDeviceControl" if enabled else "PadDeviceClearMatch",
-            interphone_mode=mode,
-        )
+            raise invalid_control()
+        await self._async_confirm_control(resource, {"26": mode}, clear=not enabled)
+
+    def _control_resource(
+        self, resource_id: str, *, require_available: bool = True
+    ) -> WorltyResource:
+        """Check the active session and resolve a target for service validation."""
+        self._require_control()
+        resource = self.model.entities.get(resource_id)
+        if (
+            resource is None
+            or require_available
+            and not self.model.resource_available(resource)
+        ):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="hub_target_unavailable"
+            )
+        return resource
+
+    def _require_control(self) -> None:
+        """Report local control admission failures to Home Assistant."""
+        client = self._client
+        if not self.connected or client is None or not client.connected:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="hub_disconnected"
+            )
+        if "control" not in client.granted_scopes:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="hub_control_forbidden"
+            )
+
+    def _control_target(self, target, fields):
+        """Recheck the original registration and writes at both transport boundaries."""
+        current = self.model.entities.get(target.entity_id)
+        if not current or current.control_identity is not target.control_identity:
+            return None
+        if not self.model.resource_available(
+            current
+        ) or not self._control_source_available(current):
+            return None
+        for key in fields:
+            definition = target.writes.get(key)
+            if (
+                definition is None
+                or current.writes.get(key) is not definition
+                or current.overrides.get(key) != definition
+                or int(key) not in current.capabilities
+            ):
+                return None
+        return current
 
     async def _async_confirm_control(
-        self,
-        resource_id: str,
-        cp: dict[str, int | float],
-        tx: dict[str, str] | None = None,
-        *,
-        require_readback: bool = True,
-        contract: str = "PadDeviceControl",
-        interphone_mode: int | None = None,
-    ) -> None:
-        """Confirm accepted batches, requiring readback only for readable fields."""
-        item_rid = f"ha-item-{secrets.token_hex(12)}"
-        epoch = self._device_sync.epoch
-        admitted_modes = (
-            interphone_modes(self.model.entities.get(resource_id))
-            if interphone_mode is not None
-            else ()
-        )
-
-        def interphone_basis():
-            """Read the descriptor and parent source bound to this mode request."""
-            resource = self.model.entities.get(resource_id)
-            if resource is None:
-                return None
-            return (
-                resource.entity_type,
-                resource.entity_class,
-                resource.device_id,
-                resource.overrides.get("26"),
-                self.model.devices.get(resource.device_id, {}).get("source"),
+        self, target: WorltyResource, values: dict, *, text=False, clear=False
+    ):
+        """Issue one command and keep the actual send snapshot for late receipts."""
+        sync = self._device_sync
+        epoch, generation = sync.epoch, self._control_generation
+        resource_id = target.entity_id
+        if not self._control_source_available(target):
+            key = (
+                "hub_control_source_changed"
+                if self._control_source(target)
+                else "hub_control_source_unknown"
+            )
+            raise HomeAssistantError(translation_domain=DOMAIN, translation_key=key)
+        if not self.model.resource_available(target):
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key="hub_target_unavailable"
             )
 
-        admitted_basis = (
-            deepcopy(interphone_basis()) if interphone_mode is not None else None
-        )
-        item = {"id": resource_id, "rid": item_rid}
-        if cp:
-            item["cp"] = cp
-        if tx:
-            item["tx"] = tx
+        item = {
+            "id": resource_id,
+            "rid": f"ha-item-{secrets.token_hex(12)}",
+            "tx" if text else "cp": values,
+        }
+        payload = {"it": [item]} if clear else {"op": 131075, "it": [item]}
+        before = None
 
-        def correlated_data(message):
-            """Return the single result matching this control item and epoch."""
-            result = message.get("payload")
-            data = result.get("d") if isinstance(result, dict) else None
-            state = data.get("st") if isinstance(data, dict) else None
-            rows = state.get("ent") if isinstance(state, dict) else None
-            if (
-                not isinstance(rows, list)
-                or len(rows) != 1
-                or not isinstance(rows[0], dict)
-                or data.get("ep") != epoch
-                or epoch != self._device_sync.epoch
-                or rows[0].get("id") != resource_id
-                or rows[0].get("rid") != item_rid
-            ):
-                return None
-            return data
-
-        async def on_update(message):
-            """Wait for a terminal result belonging to this control item."""
-            if message.get("contract") != "PadDeviceControlResult":
-                return False
-            result = message["payload"]
-            if "err" in result:
-                return True
-            data = correlated_data(message)
-            if data is None:
-                return False
-            return result.get("rsn") != "accepted"
-
-        response = await self.async_platform_request(
-            contract=contract,
-            payload=(
-                {"it": [item]}
-                if contract == "PadDeviceClearMatch"
-                else {"op": 131075, "it": [item]}
-            ),
-            expected_contracts=frozenset({"PadDeviceControlResult"}),
-            on_update=on_update,
-        )
-        result = response["payload"]
-        if not isinstance(result, dict):
-            raise WorltyRequestError("control_result_mismatch", item_rid)
-        if "err" in result:
-            error = result["err"]
-            code = (
-                str(error.get("code", "rejected"))
-                if isinstance(error, dict)
-                else "rejected"
-            )
-            raise WorltyRequestError(code, item_rid)
-        reason = result.get("rsn")
-        resource = self.model.entities.get(resource_id)
-        call = (
-            resource is not None
-            and resource.entity_type == 4
-            and resource.entity_class == 6
-            and cp == {"1": 1}
-            and not tx
-        )
-        failed_call = call and reason in {"sent_unconfirmed", "failed"}
-        if reason not in {"confirmed", "confirmed_noop"} and not failed_call:
-            raise WorltyRequestError("sent_unconfirmed", item_rid)
-        data = correlated_data(response)
-        state = data.get("st") if isinstance(data, dict) else None
-        rows = state.get("ent") if isinstance(state, dict) else None
-        if (
-            not isinstance(rows, list)
-            or len(rows) != 1
-            or not isinstance(rows[0], dict)
-        ):
-            raise WorltyRequestError("control_result_mismatch", item_rid)
-        row = rows[0]
-        # New calls, RX, or arrivals can change CALL display state after a terminal
-        # result.
-        # The PAD result confirms physical action; current POWER is display state.
-        expected_cp = cp if require_readback and not call else {}
-        expected_tx = (tx or {}) if require_readback else {}
-        if interphone_mode is not None:
-            # A no-op must describe another supported selection, including default.
-            # The device compares at execution time; never replace it with a zero write.
-            value = (
-                row.get("st", {}).get("26") if isinstance(row.get("st"), dict) else None
-            )
-            if (
-                interphone_basis() != admitted_basis
-                or interphone_modes(resource) != admitted_modes
-                or interphone_mode not in admitted_modes
-                or type(value) is not int
-                or value not in (0, *admitted_modes)
-                or (
-                    contract == "PadDeviceClearMatch"
-                    and reason == "confirmed_noop"
-                    and value == interphone_mode
+        def before_send():
+            nonlocal before
+            self._require_control()
+            if generation != self._control_generation or epoch != sync.epoch:
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN, translation_key="hub_disconnected"
                 )
+            current = self._control_target(target, values)
+            if current is None:
+                raise WorltyRequestError("control_target_changed", resource_id)
+            before = current
+
+        def accept_result(message):
+            """Reject unrelated frames before publishing a receipt or its observations."""
+            data = message.get("payload")
+            if (
+                before is None
+                or generation != self._control_generation
+                or epoch != sync.epoch
+                or not isinstance(data, dict)
+                or self._control_target(target, values) is None
             ):
-                raise WorltyRequestError("control_result_mismatch", item_rid)
-            if contract == "PadDeviceClearMatch":
-                expected_cp = {"26": 0} if reason == "confirmed" else {}
-        if (
-            data.get("ep") != self._device_sync.epoch
-            or row.get("id") != resource_id
-            or row.get("rid") != item_rid
-            or (
-                call
-                and (
-                    not isinstance(row.get("st"), dict)
-                    or type(row["st"].get("1")) is not int
-                    or row["st"]["1"] not in (0, 1)
-                )
+                return False
+            result = _control_result(sync, epoch, target, item, before, data)
+            if result is None:
+                return False
+            message["_worlty_result"] = result
+            return True
+
+        try:
+            client = self._client
+            if client is None or not client.connected:
+                raise WorltyConnectionError("PAD is not connected")
+            response = await client.async_platform_request(
+                contract="PadDeviceClearMatch" if clear else "PadDeviceControl",
+                timeout=8,
+                payload=payload,
+                expected_contracts=frozenset({"PadDeviceControlResult"}),
+                before_send=before_send,
+                accept_result=accept_result,
             )
-            or (expected_cp and not isinstance(row.get("st"), dict))
-            or any(
-                row.get("st", {}).get(key) != value
-                for key, value in expected_cp.items()
-            )
-            or (expected_tx and not isinstance(row.get("tx"), dict))
-            or any(
-                row.get("tx", {}).get(key) != value
-                for key, value in expected_tx.items()
-            )
-        ):
-            raise WorltyRequestError("control_result_mismatch", item_rid)
-        if failed_call:
-            raise WorltyRequestError(reason, item_rid)
+            result = response.get("_worlty_result")
+            if not isinstance(result, _ControlResult):
+                raise WorltyRequestError("control_result_mismatch", item["rid"])
+            if result.error is not None:
+                raise WorltyRequestError(result.error, item["rid"])
+        except (
+            WorltyRequestError,
+            WorltyAuthenticationError,
+            WorltyConnectionError,
+            OSError,
+        ) as err:
+            if isinstance(err, WorltyRequestError):
+                key = _CONTROL_ERROR_KEYS.get(err.code, "hub_control_failed")
+            elif isinstance(err, WorltyAuthenticationError):
+                key = "hub_control_forbidden"
+            else:
+                key = "hub_disconnected"
+            raise HomeAssistantError(
+                translation_domain=DOMAIN, translation_key=key
+            ) from err
 
     async def _async_connection_loop(self) -> None:
         """Maintain the authenticated connection and retry expected transport failures."""
@@ -575,7 +697,8 @@ class WorltyRuntime:
                 await self._async_full_device_sync()
                 if self._device_subscription_error is not None:
                     raise self._device_subscription_error
-                self._set_connected(self._device_sync_ready)
+                # Only the reader can mark a completed transfer ready. Another
+                # subscription error may already have followed that transfer.
                 if (
                     self._first_connection is not None
                     and not self._first_connection.done()
@@ -603,70 +726,48 @@ class WorltyRuntime:
                         break
                     # A complete late baseline can clear a queued recovery signal.
                     # Keep waiting on the same reader in that case.
-            except asyncio.CancelledError:
-                raise
-            except WorltyAuthenticationError as err:
-                if stage == "stream" and err is self._device_subscription_error:
-                    stage = "device_sync"
-                self._record_connection_failure(
-                    self._client.connection_diagnostics()["stage"]
-                    if stage == "tls_wss" and self._client is not None
-                    else stage,
-                    err,
-                )
-                self._set_connected(False)
-                if (
-                    self._first_connection is not None
-                    and not self._first_connection.done()
-                ):
-                    self._first_connection.set_exception(err)
-                    return
-                _LOGGER.warning(
-                    "설정 후 허브가 인증을 거절했습니다: %s",
-                    type(err).__name__,
-                )
-                self.entry.async_start_reauth(self.hass)
-                return
             except (
+                WorltyAuthenticationError,
                 WorltyConnectionError,
                 WorltyRequestError,
                 OSError,
                 TimeoutError,
             ) as err:
-                self._record_connection_failure(
+                if stage == "stream" and err is self._device_subscription_error:
+                    stage = "device_sync"
+                diagnostic = (
                     self._client.connection_diagnostics()["stage"]
-                    if stage == "tls_wss" and self._client is not None
-                    else stage,
-                    err,
+                    if stage == "tls_wss" and self._client
+                    else stage
                 )
-                self._set_connected(False)
-                if (
-                    self._first_connection is not None
-                    and not self._first_connection.done()
-                ):
-                    self._first_connection.set_result(None)
+                self._record_connection_failure(diagnostic, err)
+                auth = isinstance(err, WorltyAuthenticationError)
+                self._set_connected(False, grace=not auth)
+                first = self._first_connection
+                if first is not None and not first.done():
+                    if auth:
+                        first.set_exception(err)
+                        return
+                    first.set_result(None)
                 _LOGGER.warning(
                     "허브 연결이 중단됐습니다 (%s): %s", stage, type(err).__name__
                 )
+                if auth:
+                    self.entry.async_start_reauth(self.hass)
+                    return
             finally:
-                self._cancel_device_transfer_timeout()
                 for waiter in wait_tasks:
                     waiter.cancel()
                 if wait_tasks:
                     await asyncio.gather(*wait_tasks, return_exceptions=True)
-                self._device_sync.abort()
-                self._device_subscription_rid = None
-                self._device_query_rid = None
-                self._device_sync_ready = False
+                self._retire_device_stream(reconnect=False)
                 if self._device_resync_task is not None:
-                    self._device_resync_task.cancel()
                     with suppress(asyncio.CancelledError):
                         await self._device_resync_task
                     self._device_resync_task = None
-                self._set_connected(False)
                 if self._client is not None:
                     await self._client.async_disconnect()
-            if self._device_sync_completed:
+            if self._device_sync_completed and not self._device_reconnect.is_set():
                 delay = 1
             if not self._stop.is_set():
                 await asyncio.sleep(delay)
@@ -678,333 +779,343 @@ class WorltyRuntime:
         client = self._client
         if client is None or not client.connected:
             raise WorltyConnectionError("PAD is not connected")
-        self._cancel_device_transfer_timeout()
-        self._device_sync.abort()
-        self._device_sync_ready = False
-        self._device_sync_completed = False
-        self._set_connected(False)
-        self._device_resync_used = False
+        self._pause_device_sync()
+        self._device_sync_completed = self._device_resync_used = False
         self._device_reconnect = asyncio.Event()
         self._device_subscription_error = None
-        self._device_subscription_rid = f"ha-sync-{secrets.token_hex(12)}"
-        subscribed = False
+        rid = self._device_subscription_rid = f"ha-sync-{secrets.token_hex(12)}"
         try:
-            try:
-                await client.async_subscribe_device(self._device_subscription_rid)
-            except WorltyRequestError as err:
-                if err.code in {"not_authorized", str(LOCAL_PERMISSION_DENIED)}:
-                    raise WorltyAuthenticationError(
-                        "Device observation authorization was rejected"
-                    ) from err
-                if not self._device_sync_ready:
-                    await self._async_device_resync()
-            subscribed = True
-        finally:
-            if not subscribed:
-                self._device_sync.abort()
-                self._device_subscription_rid = None
+            await self._async_sync_request(client, rid, query=False)
+        except WorltyRequestError as err:
+            if err.code not in {
+                "timeout",
+                "invalid_device_transfer",
+                str(LOCAL_FAILED_PRECONDITION),
+            }:
+                self._retire_device_stream(reconnect=False)
+                raise
+            if not self._device_sync_ready:
+                query = self._reserve_device_query()
+                if query:
+                    await query
+        except (Exception, asyncio.CancelledError):
+            self._retire_device_stream(reconnect=False)
+            raise
 
-    async def _async_device_resync(self) -> None:
-        """Try one full query, then let the connection owner reconnect on failure."""
-        client = self._client
-        if (
-            self._device_resync_used
-            or self._device_sync_ready
-            or client is None
-            or not client.connected
-            or self._stop.is_set()
-        ):
-            return
-        subscription_rid = self._device_subscription_rid
-        reconnect = self._device_reconnect
-        self._cancel_device_transfer_timeout()
-        self._device_resync_used = True
-        self._device_sync_ready = False
-        self._set_connected(False)
-        self._device_sync.abort()
-        query_rid = self._device_query_rid = f"ha-resync-{secrets.token_hex(12)}"
+    async def _async_sync_request(self, client, rid, *, query):
+        """Apply the same authorization policy to subscription and recovery."""
+        request = client.async_query_device if query else client.async_subscribe_device
         try:
-            try:
-                await client.async_query_device(query_rid)
-                if not self._device_sync_ready:
-                    raise WorltyRequestError("invalid_device_transfer", query_rid)
-            except (
-                WorltyRequestError,
-                WorltyConnectionError,
-                WorltyAuthenticationError,
-            ) as err:
-                if (
-                    self._client is client
-                    and self._device_subscription_rid == subscription_rid
-                    and self._device_reconnect is reconnect
-                    and self._device_query_rid == query_rid
-                    and not self._device_sync_ready
-                    and not self._stop.is_set()
-                ):
-                    self._record_connection_failure("device_sync", err)
-                    if isinstance(err, WorltyAuthenticationError) or (
-                        isinstance(err, WorltyRequestError)
-                        and err.code in {"not_authorized", str(LOCAL_PERMISSION_DENIED)}
-                    ):
-                        self._device_subscription_rid = None
-                        self._device_subscription_error = WorltyAuthenticationError(
-                            "Device observation authorization was rejected"
-                        )
-                    _LOGGER.warning(
-                        "Device resync failed; reconnecting authenticated channel: %s",
-                        type(err).__name__,
-                    )
-                    # Never close or await the reader from its receive callback.
-                    # The connection loop owns teardown and its existing backoff.
-                    reconnect.set()
-        finally:
-            if (
+            await request(rid)
+        except WorltyRequestError as err:
+            if err.code in {"not_authorized", str(LOCAL_PERMISSION_DENIED)}:
+                raise WorltyAuthenticationError(
+                    "Device observation authorization was rejected"
+                ) from err
+            raise
+
+    async def _async_device_resync(self, client, subscription, reconnect, rid):
+        """Use only the reserved query and never revive a retired subscription."""
+
+        def active():
+            return (
                 self._client is client
                 and self._device_reconnect is reconnect
-                and self._device_query_rid == query_rid
-            ):
+                and self._device_subscription_rid == subscription
+                and self._device_query_rid == rid
+                and not self._stop.is_set()
+            )
+
+        if not active():
+            return
+        try:
+            await self._async_sync_request(client, rid, query=True)
+            if not self._device_sync_ready:
+                raise WorltyRequestError("invalid_device_transfer", rid)
+        except (
+            WorltyRequestError,
+            WorltyConnectionError,
+            WorltyAuthenticationError,
+        ) as err:
+            if not active() or self._device_sync_ready:
+                return
+            self._record_connection_failure("device_sync", err)
+            if isinstance(err, WorltyAuthenticationError):
+                self._device_subscription_error = err
+                self._retire_device_stream()
+            else:
+                # Only the query failed. The live subscription can still deliver a
+                # full baseline before the connection owner consumes this signal.
                 self._device_query_rid = None
                 self._device_sync.abort()
+                reconnect.set()
 
     def _cancel_device_transfer_timeout(self) -> None:
-        """Release the deadline owned by an automatic subscription transfer."""
+        """Revoke the current transfer deadline."""
         if self._device_transfer_timeout is not None:
             self._device_transfer_timeout.cancel()
             self._device_transfer_timeout = None
-        self._device_transfer_token = None
 
     def _arm_device_transfer_timeout(self) -> None:
-        """Bound an interrupted automatic transfer without replacing its RID."""
+        """Only a live subscription can own a recovery deadline."""
         if (
-            self._device_sync_completed
-            and self._device_query_rid is None
-            and self._device_transfer_timeout is None
-        ):
-            token = self._device_transfer_token = object()
-            self._device_transfer_timeout = asyncio.get_running_loop().call_later(
-                _DEVICE_TRANSFER_TIMEOUT,
-                self._expire_device_transfer,
-                self._client,
-                self._device_subscription_rid,
-                self._device_reconnect,
-                token,
-            )
-
-    def _expire_device_transfer(
-        self,
-        client: WorltyLocalClient | None,
-        subscription_rid: str | None,
-        reconnect: asyncio.Event,
-        token: object,
-    ) -> None:
-        """Recover one unfinished automatic transfer in its original session."""
-        if (
-            self._device_transfer_token is not token
-            or self._client is not client
-            or self._device_subscription_rid != subscription_rid
-            or self._device_reconnect is not reconnect
-            or self._device_query_rid is not None
-            or self._stop.is_set()
+            not self._device_sync_completed
+            or self._device_query_rid
+            or self._device_transfer_timeout
         ):
             return
-        self._record_connection_failure("device_sync", WorltyRequestError("timeout"))
-        self._recover_device_transfer()
+        client, subscription, reconnect = (
+            self._client,
+            self._device_subscription_rid,
+            self._device_reconnect,
+        )
 
-    def _recover_device_transfer(self) -> None:
-        """Invalidate an incomplete transfer and let its owner recover once."""
+        def expire():
+            if (
+                self._device_transfer_timeout is timer
+                and self._client is client
+                and self._device_subscription_rid == subscription
+                and self._device_reconnect is reconnect
+                and not self._stop.is_set()
+                and not self._device_query_rid
+            ):
+                self._record_connection_failure(
+                    "device_sync", WorltyRequestError("timeout")
+                )
+                self._recover_device_transfer()
+
+        timer = self._device_transfer_timeout = asyncio.get_running_loop().call_later(
+            _DEVICE_TRANSFER_TIMEOUT, expire
+        )
+
+    def _pause_device_sync(self) -> None:
+        """Block control immediately while retaining the presentation grace period."""
         self._cancel_device_transfer_timeout()
         self._device_sync.abort()
         self._device_sync_ready = False
         self._set_connected(False)
-        if self._device_query_rid is not None or self._stop.is_set():
-            return
-        if self._device_resync_used:
-            self._device_reconnect.set()
-        elif self._device_resync_task is None or self._device_resync_task.done():
+
+    def _recover_device_transfer(self) -> None:
+        """Let the reader continue while a recovery query waits for its result."""
+        if query := self._reserve_device_query():
             self._device_resync_task = self._create_owned_task(
-                self._async_device_resync(), f"{DOMAIN}-device-resync"
+                query, f"{DOMAIN}-device-resync"
             )
 
-    async def _async_handle_message(self, message: dict[str, Any]) -> bool | None:
-        """Apply validated Device updates and track subscription errors."""
-        if message.get("t") == "error":
-            if (
-                self._device_subscription_rid is not None
-                and message.get("request_id") == self._device_subscription_rid
-            ):
-                code = message.get("code")
-                retryable = message.get("retryable")
-                resnapshot = type(code) is int and code == LOCAL_RESNAPSHOT_REQUIRED
-                if resnapshot and self._device_query_rid is None:
-                    self._device_sync.abort()
-                    self._device_sync_ready = False
-                    self._set_connected(False)
-                    self._arm_device_transfer_timeout()
-                previous = self._last_connection_error
-                previous_stage = self._last_connection_error_stage
-                self._record_connection_failure(
-                    "device_sync",
-                    WorltyRequestError(str(message.get("code", "local_api_error"))),
-                )
-                if isinstance(retryable, bool):
-                    self._last_connection_error["retryable"] = retryable
-                if (
-                    previous_stage != "device_sync"
-                    or previous != self._last_connection_error
-                ):
-                    _LOGGER.warning(
-                        "허브의 상태 동기화 중 오류가 발생했습니다 (코드: %s)",
-                        self._last_connection_error["code"],
-                    )
-                if resnapshot:
-                    return True
-                denied = code == "not_authorized" or (
-                    type(code) is int and code == LOCAL_PERMISSION_DENIED
-                )
-                if denied and self._device_sync_completed:
-                    self._cancel_device_transfer_timeout()
-                    self._device_sync.abort()
-                    self._device_sync_ready = False
-                    self._set_connected(False)
-                    # The rejected observation cannot be restored by a late full.
-                    self._device_subscription_rid = None
-                    self._device_query_rid = None
-                    if self._device_resync_task is not None:
-                        self._device_resync_task.cancel()
-                    if retryable is not True:
-                        self._device_subscription_error = WorltyAuthenticationError(
-                            "Device observation authorization was rejected"
-                        )
-                    self._device_reconnect.set()
-                elif not denied and (
-                    retryable is True
-                    or (
-                        self._device_sync_completed
-                        and type(code) is int
-                        and code == LOCAL_FAILED_PRECONDITION
-                    )
-                ):
-                    self._arm_device_transfer_timeout()
-                    return True
+    def _reserve_device_query(self):
+        """Reserve a RID before the reader can deliver another subscription page."""
+        if self._device_query_rid or self._stop.is_set():
+            return
+        self._pause_device_sync()
+        client = self._client
+        if self._device_resync_used or not client or not client.connected:
+            self._device_reconnect.set()
+            return
+        self._device_resync_used = True
+        rid = self._device_query_rid = f"ha-resync-{secrets.token_hex(12)}"
+        return self._async_device_resync(
+            client, self._device_subscription_rid, self._device_reconnect, rid
+        )
+
+    def _retire_device_stream(
+        self, *, reconnect: bool = True, cancel_query: bool = True
+    ) -> None:
+        """Stop both request lifetimes before a late page can restore readiness."""
+        self._pause_device_sync()
+        self._device_subscription_rid = self._device_query_rid = None
+        task = self._device_resync_task
+        if (
+            cancel_query
+            and task is not None
+            and task is not asyncio.current_task()
+            and not task.done()
+        ):
+            task.cancel()
+        if reconnect:
+            self._device_reconnect.set()
+
+    def _handle_subscription_error(self, message: dict[str, Any]) -> bool | None:
+        """Preserve a recoverable subscription or hand reconnect to its owner."""
+        if (
+            self._device_subscription_rid is None
+            or message.get("request_id") != self._device_subscription_rid
+        ):
             return None
+        code = message.get("code")
+        retryable = message.get("retryable")
+        previous = self._last_connection_error
+        previous_stage = self._last_connection_error_stage
+        self._record_connection_failure(
+            "device_sync",
+            WorltyRequestError(str(message.get("code", "local_api_error"))),
+        )
+        if isinstance(retryable, bool):
+            self._last_connection_error["retryable"] = retryable
+        if previous_stage != "device_sync" or previous != self._last_connection_error:
+            _LOGGER.warning(
+                "허브의 상태 동기화 중 오류가 발생했습니다 (코드: %s)",
+                self._last_connection_error["code"],
+            )
+        denied = code == "not_authorized" or (
+            type(code) is int and code == LOCAL_PERMISSION_DENIED
+        )
+        resnapshot = type(code) is int and code == LOCAL_RESNAPSHOT_REQUIRED
+        recoverable = (
+            resnapshot
+            or retryable is True
+            or (self._device_sync_completed and code == LOCAL_FAILED_PRECONDITION)
+        )
+        if (
+            recoverable
+            and not denied
+            and code != LOCAL_SNAPSHOT_TOO_LARGE
+            and self._device_query_rid is None
+        ):
+            if resnapshot:
+                self._device_sync.abort()
+                self._device_sync_ready = False
+            self._set_connected(False)
+            self._arm_device_transfer_timeout()
+            return True
+        if self._device_sync_completed or self._device_query_rid is not None:
+            if denied and retryable is not True:
+                self._device_subscription_error = WorltyAuthenticationError(
+                    "Device observation authorization was rejected"
+                )
+            self._retire_device_stream()
+        return None
+
+    def _handle_sync_page(self, message: dict[str, Any]) -> bool | None:
+        """Commit the query and queued subscription pages before reopening control."""
+        rid = message.get("rid")
+        query = self._device_query_rid
+        if (
+            self._stop.is_set()
+            or rid is None
+            or rid not in (query, self._device_subscription_rid)
+        ):
+            return None
+        try:
+            payload = message["payload"]
+            if query is not None and rid != query:
+                self._device_sync.defer_subscription(payload)
+                return None
+            for page, size in self._device_sync.pages(payload, query):
+                if not self._device_sync_ready and (
+                    not isinstance(page, dict) or page.get("sm") != 1
+                ):
+                    raise ValueError("Device epoch requires a full baseline")
+                if query is not None and page.get("ep") != payload.get("ep"):
+                    # A different epoch cannot safely be ordered against this cut.
+                    raise ValueError(
+                        "Device transfer identity changed before completion"
+                    )
+                previous_epoch = self._device_sync.epoch
+                change = self._device_sync.accept(page, queued_size=size)
+                if page["sm"] == 1 and page["ep"] != previous_epoch:
+                    self._device_sync_ready = False
+                    self._set_connected(False)
+                if change is None:
+                    continue
+                self._cancel_device_transfer_timeout()
+                if page["sm"] == 1:
+                    self._device_sync_ready = True
+                    self._device_sync_completed = True
+                self._publish_device_change(change, full=page["sm"] == 1)
+        except (ValueError, TypeError, KeyError) as err:
+            self._record_connection_failure("device_sync", err)
+            if query is not None:
+                # A malformed query page settles its own waiter through the client.
+                self._retire_device_stream(cancel_query=rid != query)
+            elif self._device_sync_completed:
+                self._recover_device_transfer()
+            raise
+        if query is not None and payload["fin"]:
+            self._device_query_rid = None
+        if change is None:
+            # A deferred subscription may itself span pages. Complete the
+            # query waiter, but hold control until that transfer finishes.
+            self._arm_device_transfer_timeout()
+            return query is not None and payload["fin"]
+        if page["sm"] == 1 or query is not None or self._device_resync_used:
+            self._device_resync_used = False
+            self._device_reconnect.clear()
+        if (
+            self._device_sync_ready
+            and not self._stop.is_set()
+            and self._client is not None
+            and self._client.connected
+        ):
+            self._set_connected(True)
+        return True
+
+    async def _async_handle_message(self, message: dict[str, Any]) -> bool | None:
+        """Route inbound messages without awaiting reconnect on the reader task."""
+        if message.get("t") == "error":
+            return self._handle_subscription_error(message)
         if message.get("t") != "platform_update":
             return None
         if message.get("contract") == "PadDeviceSyncPage":
-            expected = self._device_query_rid or self._device_subscription_rid
-            if expected is None or message.get("rid") != expected:
-                return None
-            try:
-                if not self._device_sync_ready and (
-                    not isinstance(message["payload"], dict)
-                    or message["payload"].get("sm") != 1
-                ):
-                    raise ValueError("Device epoch requires a full baseline")
-                change = self._device_sync.accept(message["payload"])
-            except (ValueError, TypeError, KeyError) as err:
-                self._record_connection_failure("device_sync", err)
-                if self._device_sync_completed:
-                    self._recover_device_transfer()
-                raise
-            if change is not None:
-                self._cancel_device_transfer_timeout()
-                if message["payload"]["sm"] == 1:
-                    self._device_sync_ready = True
-                    self._device_sync_completed = True
-                    self._device_resync_used = False
-                    self._device_reconnect.clear()
-                await self._async_publish_device_change(
-                    change, full=message["payload"]["sm"] == 1
-                )
-                if (
-                    self._device_sync_ready
-                    and not self._stop.is_set()
-                    and self._client is not None
-                    and self._client.connected
-                ):
-                    self._set_connected(True)
-                return True
-            self._arm_device_transfer_timeout()
-            return False
+            return self._handle_sync_page(message)
         if message.get("contract") == "PadDeviceControlResult":
-            result = message.get("payload")
-            if not isinstance(result, dict) or result.get("rsn") not in {
-                "accepted",
-                "confirmed",
-                "confirmed_noop",
-                "sent_unconfirmed",
-                "failed",
-            }:
-                return None
-            data = result.get("d")
-            if not isinstance(data, dict) or data.get("ep") != self._device_sync.epoch:
-                return None
-            # State updates outlive RID waits, including cancellation and timeout.
-            # Apply late observations using epoch and field RV rules without completing
-            # requests again.
-            await self._async_publish_device_change(
-                self._device_sync.control_result(data)
-            )
+            result = message.get("_worlty_result")
+            if not isinstance(result, _ControlResult):
+                return False
+            if result.row is not None:
+                # A valid late observation may update HA without completing a waiter.
+                self._publish_device_change(
+                    self._device_sync.observe(result.epoch, result.row)
+                )
+            return result.valid
         return None
 
-    async def _async_publish_device_change(
-        self, change: WorltyModelChange, *, full: bool = False
-    ) -> None:
-        """Publish committed Device changes to HA registries and listeners."""
-        removed_device_ids = change.removed_devices
-        try:
-            # Check current display targets when the listener performs removal.
-            # Early registry removal can lose user settings for an entity restored
-            # immediately afterward.
-            if (
-                full
-                or change.removed
-                or change.retyped
-                or change.deactivated
-                or change.reparented
-                or change.updated_inputs
-            ):
-                self._create_owned_task(
-                    self._async_remove_registry_entities(change, full=full),
-                    f"{DOMAIN}-prune-entities",
-                )
-            if full:
-                prefix = f"{self.entry.data[CONF_DEVICE_ID]}:"
-                stale_device_ids = set()
-                for entry in dr.async_entries_for_config_entry(
-                    dr.async_get(self.hass), self.entry.entry_id
-                ):
-                    for namespace, identifier in entry.identifiers:
-                        if namespace != DOMAIN or not identifier.startswith(prefix):
-                            continue
-                        device_id = identifier[len(prefix) :]
-                        try:
-                            if str(UUID(device_id)) != device_id:
-                                continue
-                        except ValueError:
-                            continue
-                        if device_id not in self.model.devices:
-                            stale_device_ids.add(device_id)
-                removed_device_ids |= frozenset(stale_device_ids)
-            if change.updated_devices:
-                self._sync_device_registry_metadata(change)
-        except (HomeAssistantError, ValueError, TypeError, KeyError):
-            _LOGGER.exception(
-                "Registry presentation failed; Device records remain committed"
-            )
-        if change.all_ids:
-            self._notify(change)
-        if removed_device_ids:
+    def _publish_device_change(self, change: WorltyModelChange, *, full: bool = False):
+        """Notify immediately and reconcile only catalog changes after this callback."""
+        self._remember_control_sources(change, full=full)
+        if full or change.catalog or change.removed_devices:
             self._create_owned_task(
-                self._async_prune_removed_devices(removed_device_ids),
-                f"{DOMAIN}-prune-devices",
+                self._async_reconcile_registry(change, full=full), f"{DOMAIN}-reconcile"
+            )
+        if change.updated_devices:
+            try:
+                self._sync_device_registry_metadata(change)
+            except (HomeAssistantError, ValueError, TypeError, KeyError):
+                _LOGGER.exception(
+                    "Registry presentation failed; Device records remain committed"
+                )
+        if change.all_ids or change.updated_devices or change.removed_devices:
+            self._notify(change)
+
+    def _set_connected(self, connected: bool, *, grace: bool = True) -> None:
+        """Record the connection and update what the entities may present.
+
+        A lost connection keeps the last values for the grace period.
+        A rejected identity or an unloaded entry does not get that period.
+        """
+        if self.connected and not connected:
+            self._control_generation += 1
+        self.connected = connected
+        if connected or not grace or self._stop.is_set():
+            if self._grace_timer is not None:
+                self._grace_timer.cancel()
+                self._grace_timer = None
+            self._present(connected)
+        elif self.presenting and self._grace_timer is None:
+            self._grace_timer = self.hass.loop.call_later(
+                _CONNECTION_GRACE_SECONDS, self._grace_expired
             )
 
-    def _set_connected(self, connected: bool) -> None:
-        """Notify listeners when connection availability changes."""
-        if self.connected == connected:
+    def _grace_expired(self) -> None:
+        """Mark entities unavailable after a disconnection outlasts the grace."""
+        self._grace_timer = None
+        self._present(False)
+
+    def _present(self, presenting: bool) -> None:
+        """Notify listeners when the availability of all entities changes."""
+        if self.presenting == presenting:
             return
-        self.connected = connected
-        self._notify(WorltyModelChange(updated=frozenset(self.model.entities)))
+        self.presenting = presenting
+        self._notify(WorltyModelChange(all_ids=frozenset(self.model.entities)))
 
     def _notify(self, change: WorltyModelChange) -> None:
         """Notify each listener while isolating expected presentation failures."""
@@ -1045,141 +1156,100 @@ class WorltyRuntime:
             raise WorltyAuthenticationError("stored pairing scopes are invalid")
         return tuple(scope for scope in LOCAL_API_SCOPES if scope in configured)
 
-    def _sync_device_registry_metadata(self, change: WorltyModelChange) -> None:
-        """Update metadata only for devices owned by this Worlty Core entry."""
-        pad_id = str(self.entry.data[CONF_DEVICE_ID])
-        device_registry = dr.async_get(self.hass)
-        for device_id in change.updated_devices:
-            metadata = self.model.devices.get(device_id)
-            if metadata is None:
-                continue
-            entry = device_registry.async_get_device_by_identifier(
-                (DOMAIN, f"{pad_id}:{device_id}"), self.entry.entry_id
-            )
-            if entry is None or entry.config_entry_id != self.entry.entry_id:
-                continue
-            source = (
-                metadata.get("source")
-                if isinstance(metadata.get("source"), dict)
-                else {}
-            )
-            name = device_display_name(metadata, device_id, self.hass.config.language)
-            manufacturer = source.get("manufacturer")
-            model = source.get("model")
-            updates: dict[str, Any] = {}
-            if entry.name != name:
-                updates["name"] = name
-            if (
-                isinstance(manufacturer, str)
-                and manufacturer
-                and entry.manufacturer != manufacturer
-            ):
-                updates["manufacturer"] = manufacturer
-            if isinstance(model, str) and model and entry.model != model:
-                updates["model"] = model
-            if updates:
-                device_registry.async_update_device(entry.id, **updates)
-
-    async def _async_prune_removed_devices(
-        self,
-        device_ids: frozenset[str],
-    ) -> None:
-        """Remove only unlinked registry devices owned by this config entry."""
-        await asyncio.sleep(0)
-        pad_id = str(self.entry.data[CONF_DEVICE_ID])
-        device_registry = dr.async_get(self.hass)
-        entity_registry = er.async_get(self.hass)
-        live_identifiers = {(DOMAIN, pad_id)} | {
-            (DOMAIN, f"{pad_id}:{device_id}") for device_id in self.model.devices
+    def _device_details(self, device_id, *, create=False):
+        """Use defaults for new devices only. Preserve existing optional labels."""
+        metadata = self.model.devices[device_id]
+        source = metadata.get("source") or {}
+        details = {
+            "name": device_display_name(metadata, device_id, self.hass.config.language)
         }
-        for device_id in device_ids:
-            if device_id in self.model.devices:
-                continue
-            entry = device_registry.async_get_device_by_identifier(
-                (DOMAIN, f"{pad_id}:{device_id}"), self.entry.entry_id
-            )
-            if entry is None or entry.config_entry_id != self.entry.entry_id:
-                continue
-            if entry.identifiers & live_identifiers:
-                continue
-            if er.async_entries_for_device(
-                entity_registry,
-                entry.id,
-                include_disabled_entities=True,
-            ):
-                continue
-            if entry.identifiers == {(DOMAIN, f"{pad_id}:{device_id}")}:
-                device_registry.async_remove_device(entry.id)
+        for key, default in (("manufacturer", "Worlty"), ("model", "월티 허브")):
+            value = source.get(key)
+            if isinstance(value, str) and value:
+                details[key] = value
+            elif create:
+                details[key] = default
+        return details
 
-    async def _async_remove_registry_entities(
-        self,
-        change: WorltyModelChange,
-        *,
-        full: bool = False,
-    ) -> None:
-        """Remove obsolete entities and reconcile retained device associations."""
-        # Defer removal beyond the receive callback even with HA eager tasks.
+    def _sync_device_registry_metadata(self, change: WorltyModelChange) -> None:
+        registry = dr.async_get(self.hass)
+        pad = self.entry.data[CONF_DEVICE_ID]
+        for ident in change.updated_devices:
+            entry = registry.async_get_device_by_identifier(
+                (DOMAIN, f"{pad}:{ident}"), self.entry.entry_id
+            )
+            if entry and entry.config_entry_id == self.entry.entry_id:
+                updates = {
+                    k: v
+                    for k, v in self._device_details(ident).items()
+                    if getattr(entry, k) != v
+                }
+                if updates:
+                    registry.async_update_device(entry.id, **updates)
+
+    def _owned_id(self, identifier, *, entity=False):
+        """Parse only canonical registry IDs belonging to this hub."""
+        prefix = f"{self.entry.data[CONF_DEVICE_ID]}:"
+        if not identifier.startswith(prefix):
+            return None
+        ident, sep, cap = identifier[len(prefix) :].partition(":cp:")
+        if sep:
+            if not entity:
+                return None
+            special = cap in ("50:action", "26:mode:1", "26:mode:2", "26:mode:3")
+            if not special and (
+                not re.fullmatch(r"[1-9][0-9]{0,4}", cap) or int(cap) > 65535
+            ):
+                return None
+        try:
+            return ident if str(UUID(ident)) == ident else None
+        except ValueError:
+            return None
+
+    async def _async_reconcile_registry(self, change, *, full):
+        """Recheck the live projection before removing, moving or pruning HA entries."""
         await asyncio.sleep(0)
-        resource_ids = (
-            change.removed
-            | change.retyped
-            | change.deactivated
-            | change.reparented
-            | change.updated_inputs
-        )
-        if not full and not resource_ids:
-            return
-        pad_id = str(self.entry.data[CONF_DEVICE_ID])
-        entity_registry = er.async_get(self.hass)
-        owned_entries = tuple(
-            entry
-            for entry in er.async_entries_for_config_entry(
-                entity_registry, self.entry.entry_id
-            )
-            if entry.platform == DOMAIN
-        )
-        prefix = f"{pad_id}:"
-        former_devices = set()
-        for entry in owned_entries:
-            if not entry.unique_id.startswith(prefix):
-                continue
-            resource_id, separator, raw_capability = entry.unique_id[
-                len(prefix) :
-            ].partition(":cp:")
-            try:
-                if str(UUID(resource_id)) != resource_id:
+        pad, owner = str(self.entry.data[CONF_DEVICE_ID]), self.entry.entry_id
+        devices, entities = dr.async_get(self.hass), er.async_get(self.hass)
+        prune = set(change.removed_devices)
+        if full:
+            for entry in dr.async_entries_for_config_entry(devices, owner):
+                for namespace, key in entry.identifiers:
+                    if namespace == DOMAIN and (ident := self._owned_id(key)):
+                        prune.add(ident)
+        if full or change.catalog:
+            platforms = {}
+            for entry in tuple(er.async_entries_for_config_entry(entities, owner)):
+                if entry.platform != DOMAIN:
                     continue
-                raw_capability, mode_separator, raw_mode = raw_capability.partition(
-                    ":mode:"
+                ident = self._owned_id(entry.unique_id, entity=True)
+                if not ident or not full and ident not in change.catalog:
+                    continue
+                resource = self.model.entities.get(ident)
+                if resource and ident not in platforms:
+                    platforms[ident] = projected_entity_ids(pad, resource)
+                domain = platforms.get(ident, {}).get(entry.unique_id)
+                if domain != entry.entity_id.partition(".")[0]:
+                    entities.async_remove(entry.entity_id)
+                elif resource and (
+                    former := self._reparent_registry_entity(entry, resource)
+                ):
+                    prune.add(former)
+        if prune:
+            # HA may finish detaching an entity on the next event loop turn.
+            await asyncio.sleep(0)
+        for ident in prune - self.model.devices.keys():
+            key = (DOMAIN, f"{pad}:{ident}")
+            entry = devices.async_get_device_by_identifier(key, owner)
+            if (
+                entry
+                and entry.config_entry_id == owner
+                and entry.identifiers == {key}
+                and not er.async_entries_for_device(
+                    entities, entry.id, include_disabled_entities=True
                 )
-                capability_id = int(raw_capability) if separator else None
-                if separator and (
-                    str(capability_id) != raw_capability
-                    or not 0 < capability_id <= 65535
-                ):
-                    continue
-                if mode_separator and (
-                    capability_id != 26 or raw_mode not in {"1", "2", "3"}
-                ):
-                    continue
-            except ValueError:
-                continue
-            if not full and resource_id not in resource_ids:
-                continue
-            resource = self.model.entities.get(resource_id)
-            platform = (
-                projected_entity_ids(pad_id, resource).get(entry.unique_id)
-                if resource is not None
-                else None
-            )
-            if platform != entry.entity_id.partition(".")[0]:
-                entity_registry.async_remove(entry.entity_id)
-            elif resource is not None and (full or resource_id in change.reparented):
-                former = self._reparent_registry_entity(entry, resource)
-                if former is not None:
-                    former_devices.add(former)
-        if former_devices:
-            await self._async_prune_removed_devices(frozenset(former_devices))
+            ):
+                devices.async_remove_device(entry.id)
 
     def _reparent_registry_entity(
         self, entry: er.RegistryEntry, resource: WorltyResource
@@ -1194,20 +1264,11 @@ class WorltyRuntime:
         identifier = (DOMAIN, f"{pad_id}:{resource.device_id}")
         target = registry.async_get_device_by_identifier(identifier, owner)
         if target is None:
-            source = (
-                metadata.get("source")
-                if isinstance(metadata.get("source"), dict)
-                else {}
-            )
             hub = registry.async_get_device_by_identifier((DOMAIN, pad_id), owner)
             target = registry.async_get_or_create(
                 config_entry_id=owner,
                 identifiers={identifier},
-                name=device_display_name(
-                    metadata, resource.device_id, self.hass.config.language
-                ),
-                manufacturer=str(source.get("manufacturer") or "Worlty"),
-                model=str(source.get("model") or "월티 허브"),
+                **self._device_details(resource.device_id, create=True),
                 **(
                     {"via_device_id": hub.id}
                     if hub is not None and hub.config_entry_id == owner
@@ -1233,18 +1294,20 @@ class WorltyRuntime:
         ):
             return None
         namespace, identifier = next(iter(previous.identifiers))
-        prefix = f"{pad_id}:"
-        if namespace != DOMAIN or not identifier.startswith(prefix):
-            return None
-        previous_id = identifier[len(prefix) :]
-        try:
-            return previous_id if str(UUID(previous_id)) == previous_id else None
-        except ValueError:
-            return None
+        return self._owned_id(identifier) if namespace == DOMAIN else None
 
     async def _async_load_state(self) -> None:
         """Preserve inactive stored values without interpreting them or issuing IDs."""
         try:
-            restore_stored_state(await self._store.async_load())
+            self._stored_state = restore_stored_state(await self._store.async_load())
+            sources = self._stored_state.setdefault("control_sources", {})
+            if not isinstance(sources, dict) or any(
+                not isinstance(source, list)
+                or len(source) != 3
+                or any(not isinstance(field, str) or not field for field in source)
+                for source in sources.values()
+            ):
+                raise CoreStateError()
+            self._control_sources = sources
         except CoreStateError as err:
             raise WorltyAuthenticationError("stored Core state is corrupt") from err

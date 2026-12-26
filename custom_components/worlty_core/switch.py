@@ -7,13 +7,13 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CONF_PROTOCOL, PROTOCOL_V1
+from .const import CONF_PROTOCOL, DOMAIN, PROTOCOL_V1
 from .entity import WorltyEntity, setup_entry_platform
 from .input import interphone_modes
-from .input_entity import WorltyInputEntity, setup_input_platform
-from .model import WorltyModelChange, provider_entity_unique_id
+from .input_entity import WorltyInputEntity
 
 
 class WorltyInterphoneModeSwitch(WorltyInputEntity, SwitchEntity):
@@ -21,19 +21,8 @@ class WorltyInterphoneModeSwitch(WorltyInputEntity, SwitchEntity):
 
     def __init__(self, runtime: Any, resource_id: str, mode: int) -> None:
         """Give each supported mode an independent HA registry identity."""
-        super().__init__(runtime, resource_id, 26)
+        super().__init__(runtime, resource_id, 26, mode=mode)
         self.mode = mode
-        self._attr_unique_id = provider_entity_unique_id(
-            pad_id=str(runtime.entry.data["device_id"]),
-            resource_id=resource_id,
-            capability_id=26,
-            mode=mode,
-        )
-
-    @property
-    def available(self) -> bool:
-        """Require a current supported mode descriptor and an available resource."""
-        return super().available and self.mode in interphone_modes(self.resource)
 
     @property
     def is_on(self) -> bool | None:
@@ -58,18 +47,25 @@ class WorltyInterphoneModeSwitch(WorltyInputEntity, SwitchEntity):
             if self.runtime.hass.config.language == "ko"
             else {1: "Open once", 2: "Auto open", 3: "Reject"}
         )
-        return f"{super()._entity_name()} · {labels[self.mode]}"
+        base = super()._entity_name()
+        if (
+            self.resource
+            and not self.resource.metadata.get("name")
+            and base
+            in (
+                "세대현관 모드",
+                "공동현관 모드",
+                "Home entrance mode",
+                "Building entrance mode",
+            )
+        ):
+            return f"{base.rsplit(' ', 1)[0]} {labels[self.mode]}"
+        return f"{base} · {labels[self.mode]}"
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Include the selected mode along with the original resource identifiers."""
         return {**super().extra_state_attributes, "worlty_interphone_mode": self.mode}
-
-    def _is_current_projection(self) -> bool:
-        """Remove only this switch when its supported mode disappears."""
-        return super()._is_current_projection() and self.mode in interphone_modes(
-            self.resource
-        )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Select this mode through the existing confirmed write path."""
@@ -80,52 +76,14 @@ class WorltyInterphoneModeSwitch(WorltyInputEntity, SwitchEntity):
         await self.runtime.async_set_interphone_mode(self.resource_id, self.mode, False)
 
 
-def setup_interphone_switches(
-    entry: ConfigEntry, async_add_entities: AddEntitiesCallback
-) -> None:
-    """Track supported mode projections without replacing retained switches."""
-    runtime = entry.runtime_data
-
-    def modes(resource_id: str) -> set[tuple[str, int]]:
-        """List the current visible mode switches for one source entity."""
-        resource = runtime.model.entities.get(resource_id)
-        if resource is None or not resource.visible or not resource.enabled:
-            return set()
-        return {(resource_id, mode) for mode in interphone_modes(resource)}
-
-    known = set().union(
-        *(
-            modes(resource.entity_id)
-            for resource in runtime.resources_for_platform("input")
-        )
-    )
-    async_add_entities(
-        [
-            WorltyInterphoneModeSwitch(runtime, resource_id, mode)
-            for resource_id, mode in sorted(known)
-        ]
-    )
-
-    def model_changed(change: WorltyModelChange) -> None:
-        """Register additions while entity listeners handle obsolete projections."""
-        affected = {key for key in known if key[0] in change.all_ids}
-        current = set().union(*(modes(resource_id) for resource_id in change.all_ids))
-        new = current - known
-        known.difference_update(affected)
-        known.update(current)
-        if new:
-            async_add_entities(
-                [
-                    WorltyInterphoneModeSwitch(runtime, resource_id, mode)
-                    for resource_id, mode in sorted(new)
-                ]
-            )
-
-    entry.async_on_unload(runtime.add_model_listener(model_changed))
-
-
 class WorltyInputSwitch(WorltyInputEntity, SwitchEntity):
     """Writable boolean input capability."""
+
+    def __init__(self, runtime, resource_id: str, capability_id: int) -> None:
+        """Keep existing filter reset automation IDs and prefer the button."""
+        super().__init__(runtime, resource_id, capability_id)
+        if capability_id == 50:
+            self._attr_entity_registry_visible_default = False
 
     @property
     def is_on(self) -> bool | None:
@@ -144,15 +102,23 @@ class WorltyInputSwitch(WorltyInputEntity, SwitchEntity):
 class WorltySwitch(WorltyEntity, SwitchEntity):
     """Binary actuator exposed by a Worlty hub."""
 
+    def __init__(self, runtime, resource_id: str) -> None:
+        """Keep legacy gas switch IDs available for existing automations."""
+        super().__init__(runtime, resource_id)
+        if self.resource is not None and self.resource.is_gas_valve:
+            self._attr_entity_registry_visible_default = False
+
     @property
     def is_on(self) -> bool | None:
         """Return the current power state."""
-        resource = self.resource
-        value = resource.state.get("v") if resource is not None else None
-        return bool(value) if isinstance(value, (bool, int, float)) else None
+        return self.resource.power if self.resource else None
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Send a request to turn on the resource."""
+        if self.resource is not None and self.resource.is_gas_valve:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="gas_close_only"
+            )
         await self.runtime.async_set_state(self.resource_id, {"v": True})
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -177,8 +143,6 @@ async def async_setup_entry(
         async_add_entities,
         platform="switch",
         factory=WorltySwitch,
+        input_factory=WorltyInputSwitch,
+        mode_factory=WorltyInterphoneModeSwitch,
     )
-    setup_input_platform(
-        entry, async_add_entities, platform="switch", factory=WorltyInputSwitch
-    )
-    setup_interphone_switches(entry, async_add_entities)

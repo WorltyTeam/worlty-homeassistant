@@ -22,6 +22,8 @@ from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_HOST, CONF_PORT
 from homeassistant.data_entry_flow import section
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
@@ -41,6 +43,7 @@ from .const import (
     CONF_V1_MODE,
     DEFAULT_PORT,
     DOMAIN,
+    HUB_REAUTH_RELOAD_ENTRY,
     PROTOCOL_V1,
     PROTOCOL_V2,
     V1_MODE_ADVANCED,
@@ -49,6 +52,7 @@ from .const import (
 from .errors import (
     WorltyApprovalUnconfirmedError,
     WorltyAuthenticationError,
+    WorltyClientIdentityUnavailableError,
     WorltyConnectionError,
     WorltyIdentityMismatchError,
     WorltyPinMismatchError,
@@ -62,6 +66,7 @@ from .protocol import (
     async_pair_device,
     async_probe_device,
     async_read_hub_certificate,
+    valid_binding_generation,
 )
 from .tls import hub_tls_name, normalize_tls_hostname
 
@@ -236,6 +241,7 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._registration_proof: dict[str, str] | None = None
         self._resume_generation: str | None = None
         self._pair_receipt_received = False
+        self._proposal_attempted = False
         self._reauth_entry: ConfigEntry | None = None
         self._reauth_original_data: dict[str, Any] | None = None
         self._pending_rebind = False
@@ -825,6 +831,9 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             and self._reauth_original_data.get(CONF_PROTOCOL) == PROTOCOL_V1
         ):
             return self.async_abort(reason="authentication_failed")
+        if self._hub_reauth_entry_removed():
+            self._cancel_registration()
+            return self.async_abort(reason="hub_entry_removed")
         if self._registration_task is not None:
             return await self.async_step_registration()
         errors: dict[str, str] = {}
@@ -836,10 +845,13 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     self._discovery.get(CONF_HOST)
                     or user_input.get(CONF_HOST, original.get(CONF_HOST, ""))
                 ).strip()
-                port = int(
-                    self._discovery.get(CONF_PORT)
-                    or details.get(CONF_PORT, original.get(CONF_PORT, DEFAULT_PORT))
-                )
+                port_default = original.get(CONF_PORT, DEFAULT_PORT)
+                entered_port = details.get(CONF_PORT)
+                if entered_port is None or (
+                    isinstance(entered_port, str) and not entered_port.strip()
+                ):
+                    entered_port = port_default
+                port = int(self._discovery.get(CONF_PORT) or entered_port)
                 if not host or not 1 <= port <= 65535:
                     raise ValueError("invalid PAD identity")
                 expected_target = self._discovery.get(CONF_TLS_TARGET_ID)
@@ -905,11 +917,8 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     if self._hub_is_registered(tls_name, candidate[CONF_TLS_TARGET_ID]):
                         return self.async_abort(reason="already_configured")
                     self._abort_if_unique_id_configured()
-                generation = str(details.get(CONF_BINDING_GENERATION, "")).strip()
-                if generation and (
-                    not re.fullmatch(r"[0-9a-f]{16}", generation)
-                    or generation == "0000000000000000"
-                ):
+                generation = str(details.get(CONF_BINDING_GENERATION) or "").strip()
+                if generation and not valid_binding_generation(generation):
                     raise ValueError("invalid binding generation")
                 rebind = (
                     self._reauth_entry is not None
@@ -951,8 +960,8 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             port_default = (self._reauth_original_data or {}).get(
                 CONF_PORT, DEFAULT_PORT
             )
-            details_schema[vol.Optional(CONF_PORT, default=port_default)] = vol.All(
-                vol.Coerce(int), vol.Range(min=1, max=65535)
+            details_schema[vol.Optional(CONF_PORT, default=str(port_default))] = (
+                selector.TextSelector(selector.TextSelectorConfig())
             )
         schema[vol.Optional(_CONNECTION_DETAILS)] = section(
             vol.Schema(details_schema), {"collapsed": True}
@@ -1021,14 +1030,26 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             },
         )
 
+    def _hub_reauth_entry_removed(self) -> bool:
+        """Detect an entry removed while a separate configuration flow is open."""
+        entry = self._reauth_entry
+        return (
+            entry is not None
+            and self.hass.config_entries.async_get_entry(entry.entry_id) is not entry
+        )
+
     def _reauth_entry_unchanged(self) -> bool:
         """Check that reauthentication still targets the original trust data."""
         if self._reauth_entry is None:
             return True
         original = self._reauth_original_data
-        return original is not None and all(
-            self._reauth_entry.data.get(key) == original.get(key)
-            for key in _REAUTH_TRUST_KEYS
+        return (
+            original is not None
+            and not self._hub_reauth_entry_removed()
+            and all(
+                self._reauth_entry.data.get(key) == original.get(key)
+                for key in _REAUTH_TRUST_KEYS
+            )
         )
 
     async def _register(self) -> dict[str, Any]:
@@ -1049,7 +1070,9 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             identity.client_id != original[CONF_CLIENT_ID]
             or identity.ha_instance_id != original[CONF_HA_INSTANCE_ID]
         ):
-            raise WorltyAuthenticationError("stored HA pairing principal changed")
+            raise WorltyClientIdentityUnavailableError(
+                "stored HA pairing principal changed"
+            )
         session = async_get_clientsession(self.hass)
         connection = dict(
             host=candidate[CONF_HOST],
@@ -1077,6 +1100,7 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     and not task.cancelling()
                     and self._resume_generation is None
                 ):
+                    self._proposal_attempted = True
                     self._registration_proof = {
                         "window_id": window_id,
                         "request_digest": request_digest,
@@ -1129,6 +1153,9 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_registration(self, user_input=None):
         """Keep one cancellable approval wait across UI refreshes."""
+        if self._hub_reauth_entry_removed():
+            self._cancel_registration()
+            return self.async_abort(reason="hub_entry_removed")
         if self._pending_rebind:
             return await self.async_step_confirm_rebind()
         if any(
@@ -1144,9 +1171,11 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         ):
             return self.async_abort(reason="invalid_input")
         if not self._reauth_entry_unchanged():
+            self._cancel_registration()
             return self.async_abort(reason="pin_mismatch")
         if self._registration_task is None:
             self._registration_proof = None
+            self._proposal_attempted = False
             self._registration_task = self.hass.async_create_task(self._register())
         if not self._registration_task.done():
             return self.async_show_progress(
@@ -1166,6 +1195,9 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Check registration results and create or update the config entry."""
         if self._registration_task is None:
             return self.async_abort(reason="invalid_input")
+        if self._hub_reauth_entry_removed():
+            self._cancel_registration()
+            return self.async_abort(reason="hub_entry_removed")
         try:
             data = self._registration_task.result()
         except WorltyIdentityMismatchError:
@@ -1174,20 +1206,27 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self.async_step_registration_unavailable()
         except WorltyApprovalUnconfirmedError:
             return await self.async_step_approval_unconfirmed()
+        except WorltyClientIdentityUnavailableError:
+            return self.async_abort(reason="hub_identity_unavailable")
         except WorltyAuthenticationError:
             if self._pair_receipt_received:
                 return await self.async_step_retry()
+            if self._resume_generation is not None:
+                self._resume_generation = None
+                return await self.async_step_approval_unconfirmed()
             return self.async_abort(reason="authentication_failed")
         except WorltyRequestError:
             return self.async_abort(reason="authentication_failed")
         except (WorltyConnectionError, TimeoutError) as err:
+            if self._resume_generation is not None:
+                return await self.async_step_retry()
+            if self._proposal_attempted:
+                return await self.async_step_approval_unconfirmed()
             if isinstance(err, TimeoutError) or isinstance(err.__cause__, TimeoutError):
                 return await self.async_step_registration_timeout()
             _LOGGER.warning(
                 "Local registration failed: %s", type(err.__cause__ or err).__name__
             )
-            if self._resume_generation is not None:
-                return await self.async_step_retry()
             return self.async_abort(reason="cannot_connect")
         except (TypeError, ValueError):
             return self.async_abort(reason="invalid_input")
@@ -1203,24 +1242,43 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 )
             ):
                 return self.async_abort(reason="pin_mismatch")
-            self.hass.config_entries.async_update_entry(
-                self._reauth_entry,
-                data={
-                    **self._reauth_entry.data,
-                    **{
-                        key: data[key]
-                        for key in (
-                            CONF_TLS_SPKI_SHA256,
-                            CONF_BINDING_GENERATION,
-                            CONF_AUTH_SCOPES,
-                            CONF_HOST,
-                            CONF_PORT,
-                            CONF_TLS_HOSTNAME,
-                        )
-                    },
+            entry = self._reauth_entry
+            updated = {
+                **entry.data,
+                **{
+                    key: data[key]
+                    for key in (
+                        CONF_TLS_SPKI_SHA256,
+                        CONF_BINDING_GENERATION,
+                        CONF_AUTH_SCOPES,
+                        CONF_HOST,
+                        CONF_PORT,
+                        CONF_TLS_HOSTNAME,
+                    )
                 },
-            )
-            await self.hass.config_entries.async_reload(self._reauth_entry.entry_id)
+            }
+            # HA schedules the listener in this context. The flow owns the reload
+            # so it can report whether the saved connection could be restarted.
+            token = HUB_REAUTH_RELOAD_ENTRY.set(entry.entry_id)
+            try:
+                self.hass.config_entries.async_update_entry(entry, data=updated)
+            finally:
+                HUB_REAUTH_RELOAD_ENTRY.reset(token)
+            try:
+                reloaded = await self.hass.config_entries.async_reload(entry.entry_id)
+            except (HomeAssistantError, OSError, RuntimeError, ValueError) as err:
+                _LOGGER.warning(
+                    "Could not reload Worlty Hub after approval (%s)",
+                    type(err).__name__,
+                )
+                reloaded = False
+            if self._hub_reauth_entry_removed():
+                return self.async_abort(reason="hub_entry_removed")
+            if not reloaded:
+                return self.async_abort(reason="hub_reauth_reload_failed")
+            runtime = getattr(entry, "runtime_data", None)
+            if runtime is not None and not runtime.connected:
+                return self.async_abort(reason="hub_reauth_waiting")
             return self.async_abort(reason="reauth_successful")
         return self.async_create_entry(
             title=_entry_title(data[CONF_PAD_NAME], data[CONF_DEVICE_ID]), data=data
@@ -1255,7 +1313,7 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             generation = str(user_input.get(CONF_BINDING_GENERATION, "")).strip()
-            if re.fullmatch(r"[a-f0-9]{16}", generation) and int(generation, 16):
+            if valid_binding_generation(generation):
                 self._resume_generation = generation
                 return await self.async_step_retry_registration()
             errors[CONF_BINDING_GENERATION] = "invalid_input"
@@ -1277,11 +1335,19 @@ class WorltyCoreConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self.async_step_registration()
         return self.async_show_form(step_id="retry", data_schema=vol.Schema({}))
 
-    def async_remove(self) -> None:
-        """Clear registration proof and cancel pending registration."""
+    def _cancel_registration(self) -> None:
+        """Clear the approval proof and stop any pending registration."""
         self._registration_proof = None
-        if self._registration_task is not None and not self._registration_task.done():
-            self._registration_task.cancel()
+        task = self._registration_task
+        if task is not None:
+            if not task.done():
+                task.cancel()
+            elif not task.cancelled():
+                task.exception()
+
+    def async_remove(self) -> None:
+        """Stop an approval wait when HA closes the flow."""
+        self._cancel_registration()
         super().async_remove()
 
     @staticmethod
@@ -1326,8 +1392,69 @@ class _WorltyOptionsSteps:
         )
 
 
-class WorltyCoreOptionsFlow(_WorltyOptionsSteps, config_entries.OptionsFlow):
-    """Hub options flow with reloads handled by the existing update listener."""
+class WorltyCoreOptionsFlow(config_entries.OptionsFlow):
+    """Confirm a replacement without changing existing HA entity IDs."""
+
+    async def async_step_init(self, user_input=None):
+        """Open the hub's replacement confirmation."""
+        return await self.async_step_hub_replacement(user_input)
+
+    async def async_step_hub_replacement(self, user_input=None):
+        """Let the administrator approve one verified replacement."""
+        runtime = getattr(self.config_entry, "runtime_data", None)
+        if runtime is None:
+            return self.async_abort(reason="hub_no_replacement")
+        errors = {}
+        if user_input is not None:
+            resource_id = user_input.get("replacement")
+            selection = getattr(self, "_replacements", {}).get(resource_id)
+            if (
+                runtime is self._replacement_runtime
+                and selection is not None
+                and runtime.async_confirm_control_source(resource_id, selection)
+            ):
+                return self.async_create_entry(
+                    title="", data=dict(self.config_entry.options)
+                )
+            errors["base"] = "hub_replacement_changed"
+        self._replacement_runtime = runtime
+        self._replacements = runtime.control_source_replacements()
+        if not self._replacements:
+            return self.async_abort(
+                reason="hub_replacement_changed" if errors else "hub_no_replacement"
+            )
+        registry = er.async_get(self.hass)
+        labels = {}
+        prefix = f"{self.config_entry.data[CONF_DEVICE_ID]}:"
+        for row in er.async_entries_for_config_entry(
+            registry, self.config_entry.entry_id
+        ):
+            if row.platform == DOMAIN and row.unique_id.startswith(prefix):
+                resource_id = row.unique_id[len(prefix) :].partition(":cp:")[0]
+                labels.setdefault(
+                    resource_id,
+                    f"{row.name or row.original_name or row.entity_id} ({row.entity_id})",
+                )
+        return self.async_show_form(
+            step_id="hub_replacement",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("replacement"): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=[
+                                {
+                                    "value": resource_id,
+                                    "label": labels.get(resource_id, resource_id),
+                                }
+                                for resource_id in sorted(self._replacements)
+                            ],
+                            mode=selector.SelectSelectorMode.DROPDOWN,
+                        )
+                    )
+                }
+            ),
+            errors=errors,
+        )
 
 
 class WorltyClassicOptionsFlow(

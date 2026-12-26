@@ -3,8 +3,8 @@
   "config": {
     "step": {
       "registration_unavailable": {
-        "title": "Open HA registration in the Worlty app",
-        "description": "{name} did not accept the registration connection. Open **Home Assistant registration** for this hub in the Worlty app, then retry.",
+        "title": "Open the connection in the Worlty app",
+        "description": "{name} did not accept the connection. In the Worlty app, open **Devices and services > Home Assistant**, select this hub, and tap **New connection > Connect**. Then try again.",
         "menu_options": {
           "retry_registration": "Retry"
         }
@@ -29,19 +29,19 @@
       },
       "hub": {
         "title": "Choose a Worlty Hub",
-        "description": "Open Home Assistant registration in the Worlty app, then select the hub to connect.",
+        "description": "In the Worlty app, open **Devices and services > Home Assistant**, choose your hub, and tap **New connection > Connect**. Then select the same hub here.",
         "data": {
           "hub": "Worlty Hub"
         }
       },
       "approval": {
         "title": "Connect Worlty Hub",
-        "description": "Open Home Assistant registration in the Worlty app. Continue and approve the request in the app to view and control the devices connected to {name} in Home Assistant.",
+        "description": "In the Worlty app, open **Devices and services > Home Assistant**, select this hub, and tap **New connection > Connect**. Continue here and tap **Allow connection** in the app to view and control the devices connected to {name} in Home Assistant.",
         "data": {
           "host": "Worlty Hub address"
         },
         "data_description": {
-          "host": "Enter the hub’s IP or .local address, such as 192.0.2.10 or worlty-c3d4e5.local."
+          "host": "Enter the hub’s IP or .local address. For example, enter 192.0.2.10 or worlty-c3d4e5.local. The address is the only field needed when using the default port."
         },
         "sections": {
           "connection_details": {
@@ -51,7 +51,7 @@
               "binding_generation": "Connection recovery number"
             },
             "data_description": {
-              "port": "Keep the default unless you have changed it.",
+              "port": "If you did not change the port, leave this field blank or keep the default.",
               "binding_generation": "Used only to recover an existing connection. Leave this blank unless you have been given a recovery number."
             }
           }
@@ -81,7 +81,7 @@
       },
       "approval_unconfirmed": {
         "title": "Check the approval status",
-        "description": "The approval result for {name} was not received. Check the hub’s Home Assistant connection in the Worlty app. If it was not approved, open registration and retry. If it was approved, enter the recovery number if you have one.",
+        "description": "The approval result for {name} was not received. In the Worlty app, open **Devices and services > Home Assistant** and check this hub's connection. If it was not approved, tap **New connection > Connect** before trying again. If it was approved, enter the recovery number provided to you.",
         "menu_options": {
           "retry_registration": "Retry if not approved",
           "recover_registration": "Enter recovery number"
@@ -116,6 +116,10 @@
       "authentication_failed": "Could not verify the connection settings. Check the device in the Worlty app, then try again.",
       "cannot_connect": "Could not connect. Check the device power and network connection, then try again.",
       "invalid_input": "The connection details are invalid. Check the entered values and try again.",
+      "hub_entry_removed": "This Worlty Hub connection was removed from Home Assistant. Open Worlty to add the connection again.",
+      "hub_identity_unavailable": "The original connection credentials for this Home Assistant installation could not be found. Keep the existing Worlty entry and restore a Home Assistant backup that includes those credentials before trying again. Contact Worlty support if you do not have a backup.",
+      "hub_reauth_reload_failed": "The hub credentials were verified and saved, but Worlty could not reload. Keep the existing entry and try reloading it from the integrations menu.",
+      "hub_reauth_waiting": "The hub credentials were verified and saved. Wait for the connection and device state to come back before using the devices.",
       "reauth_successful": "The connection details have been verified. You can use the device again.",
       "registration_not_open": "In the Worlty app, open Home Assistant registration for this hub, then try again."
     },
@@ -126,6 +130,13 @@
   },
   "options": {
     "step": {
+      "hub_replacement": {
+        "title": "Confirm a replacement device",
+        "description": "Select the device you replaced. Confirming lets the existing entities and automations control this device again.",
+        "data": {
+          "replacement": "Replacement device"
+        }
+      },
       "init": {
         "title": "Classic Pad settings",
         "description": "Choose which items to show in Home Assistant.\n\n- **Basic**: device controls, sensors, and switches for routines, timers, and automatic on/off\n- **Advanced**: everything in Basic, plus settings for time, temperature, calibration, and more\n\nChoose Advanced if your automations use these settings.\nUse the Worlty app to change the remaining filter time and numeric timer settings.",
@@ -135,9 +146,12 @@
       }
     },
     "error": {
+      "hub_replacement_changed": "The device details or connection changed while you were confirming. Check which device you replaced and try again.",
       "invalid_mode": "Choose Basic or Advanced as the display mode."
     },
     "abort": {
+      "hub_no_replacement": "There are no Worlty Hub devices to confirm right now.",
+      "hub_replacement_changed": "The device details or connection changed while you were confirming. Check which device you replaced and try again.",
       "export_not_enabled": "There are no Worlty Hub settings to change here. Check the connection settings in the Worlty app."
     }
   },
@@ -271,6 +285,20 @@
       }
     },
     "fan": {
+      "hub_ventilation": {
+        "state_attributes": {
+          "worlty_ventilation_mode": {"name": "Ventilation mode"},
+          "worlty_fan_speed": {"name": "Ventilation speed"},
+          "preset_mode": {
+            "state": {
+              "auto_mode": "Automatic operation",
+              "eco_mode": "Eco operation",
+              "auto_speed": "Automatic speed",
+              "eco_speed": "Eco speed"
+            }
+          }
+        }
+      },
       "airone": {
         "name": "Airone {sub_id}"
       },
@@ -519,6 +547,57 @@
     }
   },
   "exceptions": {
+    "hub_invalid_control": {
+      "message": "Select a value or mode supported by this device."
+    },
+    "hub_fan_conflict": {
+      "message": "Speed and preset cannot be set together. Select only one."
+    },
+    "hub_target_unavailable": {
+      "message": "The device cannot be controlled right now. Check its connection."
+    },
+    "hub_control_forbidden": {
+      "message": "Control is not authorized. Check the Home Assistant connection permissions in the Worlty app."
+    },
+    "hub_control_source_unknown": {
+      "message": "Control was blocked because the device source could not be verified. It will resume once the hub reports the known device again."
+    },
+    "hub_control_source_changed": {
+      "message": "Control was blocked because the device source changed. If you replaced the device, confirm it in the Worlty integration options."
+    },
+    "hub_control_changed": {
+      "message": "The device or its controls changed while the request was pending. Check the current device and try again."
+    },
+    "hub_control_timeout": {
+      "message": "The Worlty Hub did not respond in time, so the request result is unknown. Check the device's current state before sending the request again."
+    },
+    "hub_control_send_timeout": {
+      "message": "The request timed out before it was sent. Check the Worlty Hub connection."
+    },
+    "hub_control_delivery_unconfirmed": {
+      "message": "The connection was lost while sending or before receiving a response. Check the device's current state before sending the request again."
+    },
+    "hub_control_unconfirmed": {
+      "message": "The device did not confirm the command. Check the current device state."
+    },
+    "hub_control_mismatch": {
+      "message": "The Worlty Hub response could not be verified. Check the current device state."
+    },
+    "hub_control_busy": {
+      "message": "The Worlty Hub is processing another request. Try again shortly."
+    },
+    "hub_control_failed": {
+      "message": "The Worlty Hub could not process the command."
+    },
+    "fan_only_temperature": {
+      "message": "Temperature cannot be set in fan-only mode. Select a mode that supports temperature control."
+    },
+    "gas_close_only": {
+      "message": "This gas valve can only be closed."
+    },
+    "hub_disconnected": {
+      "message": "The Worlty Hub connection was lost before sending the request. You can retry after the connection is restored."
+    },
     "classic_authentication_failed": {
       "message": "Could not verify the Classic Pad connection. Check the device address and access token."
     },

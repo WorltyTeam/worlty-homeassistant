@@ -21,7 +21,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import CONF_PROTOCOL, PROTOCOL_V1
 from .entity import WorltyEntity, setup_entry_platform
-from .input_entity import WorltyInputEntity, setup_input_platform
+from .input_entity import WorltyInputEntity
 
 _DEVICE_CLASSES = {
     4: SensorDeviceClass.BATTERY,
@@ -136,7 +136,5 @@ async def async_setup_entry(
         async_add_entities,
         platform="sensor",
         factory=WorltySensor,
-    )
-    setup_input_platform(
-        entry, async_add_entities, platform="sensor", factory=WorltyInputSensor
+        input_factory=WorltyInputSensor,
     )

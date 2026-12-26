@@ -2,7 +2,8 @@
 
 from homeassistant.components.text import TextEntity
 
-from .input_entity import WorltyInputEntity, setup_input_platform
+from .entity import setup_entry_platform
+from .input_entity import WorltyInputEntity
 
 
 class WorltyInputText(WorltyInputEntity, TextEntity):
@@ -21,6 +22,6 @@ class WorltyInputText(WorltyInputEntity, TextEntity):
 
 async def async_setup_entry(hass, entry, async_add_entities):
     """Set up entities for the configured device protocol."""
-    setup_input_platform(
-        entry, async_add_entities, platform="text", factory=WorltyInputText
+    setup_entry_platform(
+        entry, async_add_entities, platform="text", input_factory=WorltyInputText
     )

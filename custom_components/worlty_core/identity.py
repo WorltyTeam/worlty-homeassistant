@@ -16,7 +16,7 @@ from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN
 from .crypto import generate_private_key_pem, load_private_key
-from .errors import WorltyAuthenticationError
+from .errors import WorltyAuthenticationError, WorltyClientIdentityUnavailableError
 
 _STORE_VERSION = 3
 # Keep the storage key so HA can migrate the existing version 2 Store.
@@ -124,7 +124,7 @@ class _IdentityRepository:
     async def async_resolve(self, client_id: str | None) -> WorltyClientIdentity:
         """Resolve the active or explicitly pending pairing identity."""
         async with self._lock:
-            state = await self._async_ensure_loaded()
+            state = await self._async_ensure_loaded(initialize=client_id is None)
             if client_id is None or secrets.compare_digest(
                 client_id,
                 state.active.client_id,
@@ -136,18 +136,18 @@ class _IdentityRepository:
                 rotation.replacement.client_id,
             ):
                 return rotation.replacement
-            raise WorltyAuthenticationError(
+            raise WorltyClientIdentityUnavailableError(
                 "stored pairing principal does not match the HA client identity"
             )
 
-    async def _async_ensure_loaded(self) -> WorltyIdentityState:
+    async def _async_ensure_loaded(self, *, initialize: bool) -> WorltyIdentityState:
         """Load once and drain any durable write before releasing cancellation."""
         if self._state is not None:
             return self._state
         # Cancellation must not leave a Store write that could overwrite the next
         # attempt.
         # Hold the repository lock until that I/O finishes.
-        task = asyncio.create_task(self._async_load_state())
+        task = asyncio.create_task(self._async_load_state(initialize=initialize))
         try:
             state = await asyncio.shield(task)
         except asyncio.CancelledError:
@@ -169,7 +169,7 @@ class _IdentityRepository:
             atomic_writes=True,
         )
 
-    async def _async_load_state(self) -> WorltyIdentityState:
+    async def _async_load_state(self, *, initialize: bool) -> WorltyIdentityState:
         """Load or create durable identity state while preserving recovery data."""
         if self._hass.is_stopping:
             raise WorltyAuthenticationError(
@@ -184,6 +184,10 @@ class _IdentityRepository:
                 "HA client identity is unavailable during shutdown"
             )
         if value is None:
+            if not initialize:
+                raise WorltyClientIdentityUnavailableError(
+                    "stored HA client identity is missing"
+                )
             state = WorltyIdentityState(
                 active=_new_identity(),
                 rotation=None,
@@ -199,8 +203,8 @@ class _IdentityRepository:
                 else:
                     return _parse_state(value)
             except (KeyError, TypeError, ValueError, AttributeError) as err:
-                raise WorltyAuthenticationError(
-                    "stored HA client identity is corrupt; explicit re-pairing is required"
+                raise WorltyClientIdentityUnavailableError(
+                    "stored HA client identity is corrupt"
                 ) from err
         serialized = _serialize_state(state)
         await store.async_save(serialized)

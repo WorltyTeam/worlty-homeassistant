@@ -5,47 +5,94 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from homeassistant.components.light import ATTR_BRIGHTNESS, ColorMode, LightEntity
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    ATTR_COLOR_TEMP_KELVIN,
+    ColorMode,
+    LightEntity,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import CONF_PROTOCOL, PROTOCOL_V1
 from .entity import WorltyEntity, setup_entry_platform
+from .runtime import invalid_control
 
 
 class WorltyLight(WorltyEntity, LightEntity):
     """Hub light with percentage or device-specific brightness levels."""
 
-    def _level_limits(self) -> tuple[int, int, int] | None:
-        """Return declared brightness bounds and step information."""
+    def _levels(self, *, write: bool) -> range | tuple[int, ...]:
+        """Return the ordered positive levels permitted by both grid and choices."""
         resource = self.resource
         if resource is None or 31 not in resource.capabilities:
-            return None
+            return ()
         descriptor = resource.overrides.get("31", {})
-        minimum, maximum = descriptor.get("mn", 0), descriptor.get("mx")
+        if not descriptor.get("ac", 0) & (2 if write else 1):
+            return ()
+        return (
+            resource.levels
+            if resource.levels is not None
+            else resource.light_levels(descriptor)
+        )
+
+    def _percentage(self, brightness: int) -> int | float | None:
+        """Round a positive HA brightness to a declared percentage, including fractional steps."""
+        resource = self.resource
+        if resource is None or not resource.writable(2):
+            return None
+        descriptor = resource.overrides.get("2", {})
+        minimum = descriptor.get("mn", 0)
+        maximum = descriptor.get("mx", 100)
         step = descriptor.get("st", 1)
-        if any(
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            or int(value) != value
-            for value in (minimum, maximum, step)
+        if (
+            descriptor.get("vt", 2) != 2
+            or any(
+                type(value) not in (int, float) or not math.isfinite(value)
+                for value in (minimum, maximum, step)
+            )
+            or not 0 <= minimum <= maximum <= 100
+            or step <= 0
         ):
             return None
-        if minimum < 0 or maximum < 1 or minimum > maximum or step <= 0:
+        first = minimum or step
+        if first > maximum or not math.isfinite(100 / step):
             return None
-        minimum, maximum, step = int(minimum), int(maximum), int(step)
-        if minimum == 0 and step > maximum:
+        raw = brightness * 100 / 255
+        requested = max(1, round(raw))
+        if "ev" in descriptor:
+            permitted = sorted(
+                v
+                for v in descriptor["ev"]
+                if first <= v <= maximum
+                and math.isclose(
+                    (v - minimum) / step,
+                    round((v - minimum) / step),
+                    rel_tol=0,
+                    abs_tol=1e-6,
+                )
+            )
+            if not permitted:
+                return None
+            return next((v for v in permitted if v >= requested), permitted[-1])
+        # Round-trip the 8-bit representation of an observed fractional grid point.
+        nearest = first + round((raw - first) / step) * step
+        if first <= nearest <= maximum and round(nearest * 255 / 100) == brightness:
+            value = nearest
+        else:
+            last = math.floor((maximum - first) / step + 1e-9)
+            index = max(0, min(last, math.ceil((requested - first) / step - 1e-9)))
+            value = first + index * step
+        value = round(value, 12)
+        if not 0 < value <= maximum:
             return None
-        return minimum, maximum, step
+        return int(value) if value == int(value) else value
 
     @property
     def is_on(self) -> bool | None:
         """Return the current power state."""
-        resource = self.resource
-        value = resource.state.get("v") if resource is not None else None
-        return bool(value) if isinstance(value, (bool, int, float)) else None
+        return self.resource.power if self.resource else None
 
     @property
     def brightness(self) -> int | None:
@@ -53,69 +100,117 @@ class WorltyLight(WorltyEntity, LightEntity):
         resource = self.resource
         if resource is None:
             return None
-        if 2 in resource.capabilities:
-            value = resource.state.get("br")
-            if not isinstance(value, (int, float)):
-                return None
-            return round(max(0, min(100, value)) * 255 / 100)
-        limits = self._level_limits()
-        value = resource.state.get("br_level")
+        percent = resource.state.get("br")
         if (
-            limits is None
-            or isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            or int(value) != value
+            resource.overrides.get("2", {}).get("ac", 0) & 1
+            and type(percent) in (int, float)
+            and 0 <= percent <= 100
         ):
+            return round(percent * 255 / 100)
+        levels = self._levels(write=False)
+        level = resource.state.get("br_level")
+        if not levels or type(level) not in (int, float) or not math.isfinite(level):
             return None
-        return round(max(0, min(limits[1], value)) * 255 / limits[1])
+        if level == 0:
+            return 0
+        if int(level) != level or int(level) not in levels:
+            return None
+        ordinal = levels.index(int(level)) + 1
+        if len(levels) <= 100:
+            percent = ordinal * 100 // len(levels)
+            return round(percent * 255 / 100)
+        return max(1, ordinal * 255 // len(levels))
+
+    def _kelvin_bounds(self) -> tuple[int, int] | None:
+        """Expose native color temperature only with a declared Kelvin range."""
+        resource = self.resource
+        if resource is None or not resource.writable(54):
+            return None
+        field = resource.overrides.get("54", {})
+        minimum, maximum = field.get("mn"), field.get("mx")
+        if (
+            field.get("vt") == 2
+            and field.get("un", "K") == "K"
+            and type(minimum) is int
+            and type(maximum) is int
+            and 0 < minimum <= maximum
+        ):
+            return minimum, maximum
+        return None
+
+    @property
+    def color_temp_kelvin(self) -> int | None:
+        """Show the last actual Kelvin observation, if readable."""
+        resource = self.resource
+        if resource is not None and resource.overrides.get("54", {}).get("ac", 0) & 1:
+            value = resource.state.get("color_temperature")
+            if type(value) is int and value > 0:
+                return value
+        return None
+
+    @property
+    def min_color_temp_kelvin(self) -> int:
+        """Use the fixture's advertised warm limit."""
+        bounds = self._kelvin_bounds()
+        return bounds[0] if bounds else super().min_color_temp_kelvin
+
+    @property
+    def max_color_temp_kelvin(self) -> int:
+        """Use the fixture's advertised cool limit."""
+        bounds = self._kelvin_bounds()
+        return bounds[1] if bounds else super().max_color_temp_kelvin
 
     @property
     def supported_color_modes(self) -> set[ColorMode]:
-        """Return HA color modes matching the device's brightness support."""
+        """Return native Kelvin or brightness controls when supported."""
+        if self._kelvin_bounds() is not None:
+            return {ColorMode.COLOR_TEMP}
         resource = self.resource
-        return (
-            {ColorMode.BRIGHTNESS}
-            if resource is not None
-            and (2 in resource.capabilities or self._level_limits() is not None)
-            else {ColorMode.ONOFF}
-        )
+        if (
+            resource is not None
+            and resource.supports_power(True)
+            and (self._percentage(255) is not None or self._levels(write=True))
+        ):
+            return {ColorMode.BRIGHTNESS}
+        return {ColorMode.ONOFF}
 
     @property
     def color_mode(self) -> ColorMode:
         """Return the HA color mode supported by the resource."""
-        return (
-            ColorMode.BRIGHTNESS
-            if ColorMode.BRIGHTNESS in self.supported_color_modes
-            else ColorMode.ONOFF
-        )
+        return next(iter(self.supported_color_modes))
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Send a request to turn on the resource."""
         state: dict[str, Any] = {"v": True}
-        if (
-            ATTR_BRIGHTNESS in kwargs
-            and ColorMode.BRIGHTNESS in self.supported_color_modes
-        ):
+        if ATTR_BRIGHTNESS in kwargs:
             brightness = max(0, min(255, int(kwargs[ATTR_BRIGHTNESS])))
-            resource = self.resource
-            if resource is not None and 2 in resource.capabilities:
-                state["br"] = round(brightness * 100 / 255)
-            elif (limits := self._level_limits()) is not None:
-                if brightness == 0:
-                    state["v"] = False
+            if brightness == 0:
+                await self.async_turn_off()
+                return
+            if (percentage := self._percentage(brightness)) is not None:
+                state["br"] = percentage
+            elif levels := self._levels(write=True):
+                count = len(levels)
+                if count <= 100:
+                    percent = max(1, round(brightness * 100 / 255))
+                    index = (percent * count - 1) // 100
                 else:
-                    minimum, maximum, step = limits
-                    # Snap to the descriptor's minimum-anchored integer grid.
-                    denominator = 255 * step
-                    index = (
-                        brightness * maximum - minimum * 255 + denominator // 2
-                    ) // denominator
-                    index = max(
-                        1 if minimum == 0 else 0,
-                        min((maximum - minimum) // step, index),
-                    )
-                    state["br_level"] = minimum + index * step
+                    index = (brightness * count - 1) // 255
+                state["br_level"] = levels[index]
+            else:
+                raise invalid_control()
+        if ATTR_COLOR_TEMP_KELVIN in kwargs:
+            kelvin = kwargs[ATTR_COLOR_TEMP_KELVIN]
+            bounds = self._kelvin_bounds()
+            if (
+                bounds is None
+                or type(kelvin) is not int
+                or not bounds[0] <= kelvin <= bounds[1]
+            ):
+                raise invalid_control()
+            if ATTR_BRIGHTNESS not in kwargs:
+                state = {}
+            state["color_temperature"] = kelvin
         await self.runtime.async_set_state(self.resource_id, state)
 
     async def async_turn_off(self, **kwargs: Any) -> None:

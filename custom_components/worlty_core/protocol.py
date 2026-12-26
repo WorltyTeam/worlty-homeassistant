@@ -33,6 +33,7 @@ from .const import (
     LOCAL_MAX_MESSAGE_BYTES,
     LOCAL_PAIRING_PATH,
     LOCAL_RESNAPSHOT_REQUIRED,
+    LOCAL_SNAPSHOT_TOO_LARGE,
     LOCAL_SUBPROTOCOL,
 )
 from .crypto import (
@@ -68,6 +69,7 @@ from .wdp.external_auth import (
 
 _LOGGER = logging.getLogger(__name__)
 MessageHandler = Callable[[dict[str, Any]], Awaitable[bool | None]]
+ControlResultFilter = Callable[[dict[str, Any]], bool]
 _PROBE_CLOSE_TIMEOUT = 1.0
 
 
@@ -137,15 +139,13 @@ def _read_challenge(frame: Mapping[str, Any], *, pairing: bool = False) -> None:
             raise WorltyAuthenticationError("PAD challenge identity is invalid")
 
 
-def _binding_generation(value: Any) -> str:
-    """Validate the nonzero registration generation identifier."""
-    if (
-        not isinstance(value, str)
-        or re.fullmatch(r"[0-9a-f]{16}", value) is None
-        or int(value, 16) == 0
-    ):
-        raise WorltyAuthenticationError("PAD binding generation is invalid")
-    return value
+def valid_binding_generation(value: object) -> bool:
+    """Check a nonzero unsigned 64-bit generation in canonical wire form."""
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[0-9a-f]{16}", value) is not None
+        and value != "0000000000000000"
+    )
 
 
 def _scopes_from_mask(
@@ -456,13 +456,13 @@ async def async_pair_device(
                         encode_local_pairing_proposal_transcript(fields),
                     ),
                 }
+                if proposal_ready is not None:
+                    proposal_ready(
+                        pairing["pairing_window_id"],
+                        local_pairing_proposal_digest_hex(fields),
+                    )
                 proposal_sent = True
                 await websocket.send_json(frame)
-            if proposal_ready is not None:
-                proposal_ready(
-                    pairing["pairing_window_id"],
-                    local_pairing_proposal_digest_hex(fields),
-                )
             result = await _receive_json(
                 websocket, timeout=max(0.0, approval_deadline - loop.time())
             )
@@ -484,7 +484,10 @@ async def async_pair_device(
                 )
             ):
                 raise WorltyAuthenticationError("PAD pairing receipt mismatch")
-            return AUTH_SCOPES, _binding_generation(result.get("binding_generation"))
+            generation = result.get("binding_generation")
+            if not valid_binding_generation(generation):
+                raise WorltyAuthenticationError("PAD binding generation is invalid")
+            return AUTH_SCOPES, generation
     except (ClientError, WorltyConnectionError, OSError, TimeoutError) as err:
         if proposal_sent:
             # Receipt loss cannot establish whether the hub saved the approval.
@@ -496,7 +499,7 @@ async def async_pair_device(
         raise WorltyConnectionError("Local registration did not complete") from err
     finally:
         if websocket is not None:
-            await websocket.close()
+            await _close_probe_websocket(websocket)
 
 
 class WorltyLocalClient:
@@ -525,14 +528,7 @@ class WorltyLocalClient:
         self._expected_pin = expected_pin
         self._expected_device_id = expected_device_id
         self._expected_target_id = expected_target_id
-        if (
-            not isinstance(binding_generation, str)
-            or len(binding_generation) != 16
-            or binding_generation == "0000000000000000"
-            or any(
-                character not in "0123456789abcdef" for character in binding_generation
-            )
-        ):
+        if not valid_binding_generation(binding_generation):
             raise ValueError("binding generation must be nonzero lowercase u64 hex")
         self._binding_generation = binding_generation
         self._identity = identity
@@ -545,7 +541,7 @@ class WorltyLocalClient:
         self._verified_spki_sha256 = ""
         self._send_lock = asyncio.Lock()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
-        self._request_updates: dict[str, MessageHandler] = {}
+        self._control_results: dict[str, ControlResultFilter] = {}
         self._device_queries: set[str] = set()
         self.device_id = ""
         self.granted_scopes: tuple[str, ...] = ()
@@ -728,6 +724,7 @@ class WorltyLocalClient:
         """Close the session and fail each pending request exactly once."""
         websocket = self._websocket
         self._websocket = None
+        self._control_results.clear()
         self._verified_spki_sha256 = ""
         self.granted_scopes = ()
         self.granted_scope_mask = 0
@@ -784,31 +781,9 @@ class WorltyLocalClient:
         self, frame: dict[str, Any], *, timeout: float
     ) -> dict[str, Any]:
         """Wait for a complete Device subscription or query transfer."""
-        request_id = frame["rid"]
-        websocket = self._websocket
-        if websocket is None or websocket.closed:
-            raise WorltyConnectionError("Worlty Local API is not connected")
-        if request_id in self._pending:
-            raise WorltyRequestError("duplicate_request", request_id)
         if not self.granted_scope_mask & 1:
             raise WorltyAuthenticationError("Device observe scope is not granted")
-        future = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = future
-        try:
-            async with asyncio.timeout(timeout):
-                async with self._send_lock:
-                    await websocket.send_json(frame)
-                return await future
-        except TimeoutError as err:
-            raise WorltyRequestError("timeout", request_id) from err
-        except (ClientError, OSError) as err:
-            raise WorltyConnectionError("Worlty Local API transfer failed") from err
-        finally:
-            self._pending.pop(request_id, None)
-            if not future.done():
-                future.cancel()
-            elif not future.cancelled():
-                future.exception()
+        return await self._request(frame, timeout)
 
     async def async_platform_request(
         self,
@@ -817,14 +792,10 @@ class WorltyLocalClient:
         payload: Mapping[str, Any],
         timeout: float,
         expected_contracts: frozenset[str],
-        on_update: MessageHandler | None = None,
+        before_send: Callable[[], None],
+        accept_result: ControlResultFilter,
     ) -> dict[str, Any]:
-        """Validate updates and await a final response while the request is active.
-
-        Call on_update after state reception and finish waiting only if it returns
-        True. Release callbacks on cancellation or completion. Progress updates do
-        not extend the timeout.
-        """
+        """Wait for a correlated terminal response without extending the deadline."""
         request_id = f"ha-platform-{secrets.token_hex(8)}"
         frame = {
             "t": "platform_request",
@@ -838,39 +809,50 @@ class WorltyLocalClient:
         )
         if encoded_bytes > LOCAL_MAX_MESSAGE_BYTES:
             raise WorltyRequestError("request_too_large", request_id)
+        response = await self._request(frame, timeout, before_send, accept_result)
+        if response.get("contract") not in expected_contracts:
+            raise WorltyRequestError(
+                "platform_contract_mismatch", str(response.get("contract", ""))
+            )
+        return response
+
+    async def _request(self, frame, timeout, before_send=None, accept_result=None):
+        """Own one waiter and one deadline across queueing, sending and receipt."""
         websocket = self._websocket
         if websocket is None or websocket.closed:
             raise WorltyConnectionError("Worlty Local API is not connected")
-        future = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = future
-        if on_update is not None:
-            self._request_updates[request_id] = on_update
+        rid = frame["rid"]
+        if rid in self._pending or rid in self._control_results:
+            raise WorltyRequestError("duplicate_request", rid)
+        future = self._pending[rid] = asyncio.get_running_loop().create_future()
+        sending = False
         try:
             async with asyncio.timeout(timeout):
                 async with self._send_lock:
                     if self._websocket is not websocket or websocket.closed:
                         raise WorltyConnectionError("Worlty Local API session changed")
+                    if before_send is not None:
+                        before_send()
+                        self._control_results[rid] = accept_result
+                    sending = True
                     await websocket.send_json(frame)
-                response = await future
-        except ClientError as err:
-            raise WorltyConnectionError(
-                "Worlty Local API platform request failed"
-            ) from err
+                return await future
         except TimeoutError as err:
-            raise WorltyRequestError("timeout", request_id) from err
+            code = "send_timeout" if before_send and not sending else "timeout"
+            raise WorltyRequestError(code, rid) from err
+        except (ClientError, OSError, WorltyConnectionError) as err:
+            if before_send and sending:
+                raise WorltyRequestError("control_delivery_unconfirmed", rid) from err
+            raise WorltyConnectionError("Worlty Local API transfer failed") from err
         finally:
-            self._pending.pop(request_id, None)
-            self._request_updates.pop(request_id, None)
-            if not future.done():
-                future.cancel()
-            elif not future.cancelled():
+            self._pending.pop(rid, None)
+            if not future.cancel() and not future.cancelled():
                 future.exception()
-        if response.get("contract") not in expected_contracts:
-            raise WorltyRequestError(
-                "platform_contract_mismatch",
-                str(response.get("contract", "")),
-            )
-        return response
+            if len(self._control_results) > 256:
+                for old in self._control_results:
+                    if old not in self._pending:
+                        del self._control_results[old]
+                        break
 
     async def _async_reader(self) -> None:
         """Read Local API frames and close session state when the reader exits."""
@@ -945,7 +927,13 @@ class WorltyLocalClient:
         elif message.get("t") == "error":
             request_id = message.get("request_id")
             code = message.get("code")
-            may_continue = message.get("retryable") is True or (
+            if isinstance(request_id, str) and request_id in self._control_results:
+                if type(code) is not int and not (isinstance(code, str) and code):
+                    return
+                del self._control_results[request_id]
+            may_continue = (
+                message.get("retryable") is True and code != LOCAL_SNAPSHOT_TOO_LARGE
+            ) or (
                 type(code) is int
                 and code in {LOCAL_FAILED_PRECONDITION, LOCAL_RESNAPSHOT_REQUIRED}
             )
@@ -968,6 +956,18 @@ class WorltyLocalClient:
             if contract not in {"PadDeviceSyncPage", "PadDeviceControlResult"}:
                 return
             _device_envelope(message, incoming=True, scope=self.granted_scope_mask)
+            request_id = message["rid"]
+            if contract == "PadDeviceControlResult":
+                accept_result = self._control_results.get(request_id)
+                if accept_result is None or not accept_result(message):
+                    return
+            elif request_id in self._control_results:
+                return
+            elif request_id in self._device_queries:
+                # A query may already have timed out before its RID is retired.
+                future = self._pending.get(request_id)
+                if future is None or future.done():
+                    return
             try:
                 committed = await self._message_handler(message)
             except (TypeError, ValueError, KeyError, WorltyRequestError) as err:
@@ -1011,26 +1011,20 @@ class WorltyLocalClient:
                         WorltyRequestError("invalid_device_transfer", message["rid"])
                     )
                 return
-            request_id = message.get("rid")
-            future = (
-                self._pending.get(request_id) if isinstance(request_id, str) else None
-            )
-            on_update = self._request_updates.get(request_id)
-            if future is not None and not future.done() and on_update is not None:
-                try:
-                    committed = await on_update(message)
-                except (TypeError, ValueError, KeyError, WorltyRequestError) as err:
-                    if not future.done():
-                        future.set_exception(err)
+            future = self._pending.get(request_id)
+            if contract == "PadDeviceControlResult":
+                if message["payload"].get("rsn") == "accepted":
                     return
-                if committed is not True:
-                    return
-            if (
-                contract == "PadDeviceSyncPage"
-                and committed is False
+                # Retire even a late result once the receiver validates it.
+                if committed is True:
+                    self._control_results.pop(request_id, None)
+            if future is None or future.done():
+                return
+            if contract == "PadDeviceControlResult" or committed is True:
+                future.set_result(message)
+            elif (
+                committed is False
                 and request_id in self._device_queries
-                and future is not None
-                and not future.done()
                 and self._websocket is not None
             ):
                 async with self._send_lock:
@@ -1042,19 +1036,10 @@ class WorltyLocalClient:
                             "payload": {"cur": message["payload"]["nc"]},
                         }
                     )
-            if (
-                future is not None
-                and not future.done()
-                and (contract != "PadDeviceSyncPage" or committed is True)
-                and (
-                    contract != "PadDeviceControlResult"
-                    or message["payload"].get("rsn") != "accepted"
-                )
-            ):
-                future.set_result(message)
 
     def _fail_pending(self, error: Exception) -> None:
         """Fail and release all pending requests after connection closure."""
+        self._control_results.clear()
         for future in tuple(self._pending.values()):
             if not future.done():
                 future.set_exception(error)

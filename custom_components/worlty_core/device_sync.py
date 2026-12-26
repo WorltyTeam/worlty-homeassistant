@@ -1,22 +1,30 @@
-"""Schema6 Device receiver with collection revisions and complete transfers."""
+"""Atomic hub Device transfers and correlated observations."""
 
 from __future__ import annotations
 
 import copy
 import json
 import math
+import re
+from collections import ChainMap
 from dataclasses import replace
 from typing import Any
 
 from .display_name import display_names
-from .input import interphone_modes
-from .model import WorltyModel, WorltyModelChange, WorltyResource
+from .input import _number, input_capabilities, interphone_modes
+from .model import (
+    DeviceRecord,
+    WorltyModel,
+    WorltyModelChange,
+    WorltyResource,
+    projections,
+)
 from .naming import INTERPHONE_TIME_KEYS
 from .wdp.generated_external_platform import CAPABILITY_BY_ID
 
 _MAX_RECORDS = 10240
 _MAX_BUFFER_BYTES = 16 * 1024 * 1024
-
+_EMPTY = DeviceRecord()
 _COLLECTIONS = {
     "se": ("st", "ent"),
     "sd": ("st", "dev"),
@@ -37,794 +45,838 @@ _STATE_KEYS = {
     "16": "pos",
     "30": "swing",
     "31": "br_level",
+    "54": "color_temperature",
+    "58": "fan_percentage",
 }
+_STATE_TYPES = {"1": 1, **dict.fromkeys(("5", "6", "12", "14", "15", "30"), 3)}
+_CONTROL_KEYS = {v: k for k, v in _STATE_KEYS.items() if k not in ("4", "12")}
+_CONTROL_KEYS["cover_action"] = "57"
+_ACTIONS = {
+    k: {i["value"] for i in CAPABILITY_BY_ID[int(_CONTROL_KEYS[k])]["values"]}
+    for k in ("swing", "cover_action")
+}
+_ENTRANCES = {"view.interphone.home": "home", "view.interphone.apartment": "apartment"}
+_MODE_KEYS = {
+    f"entity.setting.interphone.{name}.mode": name for name in _ENTRANCES.values()
+}
+_PHONE_KEYS = (*_MODE_KEYS, *INTERPHONE_TIME_KEYS)
+_VIEW_KEYS = tuple(_ENTRANCES)
 
 
-def _number(value):
-    """Check for a finite JSON number without accepting booleans."""
-    try:
-        return type(value) in (int, float) and math.isfinite(value)
-    except OverflowError:
-        return False
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
 
 
-def _retained_size(value):
-    """Measure raw rows and replay history using the same UTF-8 byte budget."""
+def _identifier(value):
+    return isinstance(value, str) and 0 < len(value) <= 128
+
+
+def _bytes(value):
     return len(
-        json.dumps(value, ensure_ascii=False).encode("utf-8", errors="surrogatepass")
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode(
+            "utf-8", errors="surrogatepass"
+        )
     )
 
 
-_CONTROL_KEYS = {
-    value: key for key, value in _STATE_KEYS.items() if key not in {"4", "12"}
-}
+def _cost(ident, record):
+    """Bill the live data and retained revision evidence, including tombstones."""
+    return (
+        (_bytes(record.row) if record.row else 0)
+        + (_bytes((ident, record.revision)) if record.revision >= 0 else 0)
+        + (_bytes((ident, record.versions)) if record.versions else 0)
+    )
+
+
+def _origin(device):
+    source = _mapping((device or {}).get("src"))
+    return tuple(source.get(k) for k in ("ow", "pv", "iid", "nid"))
+
+
+def _merge(old, sample, partial):
+    """A subscription replaces omitted fields. A receipt only fills or advances them."""
+    rv = sample["rv"]
+    previous = old.row or {}
+    row = previous | sample
+    row["rv"] = previous.get("rv", 0) if partial else rv
+    row["ts"] = max(
+        (v if type(v) is int else 0) for v in (previous.get("ts"), sample.get("ts"))
+    )
+    versions = old.versions.copy()
+    for section in ("st", "tx"):
+        prior = _mapping(previous.get(section))
+        incoming = sample.get(section, {})
+        if not isinstance(incoming, dict):
+            row[section] = {
+                k: v for k, v in prior.items() if versions.get(k, 0) > rv
+            } or incoming
+            continue
+        values = prior.copy()
+        if not partial:
+            for key in prior.keys() - incoming.keys():
+                if versions.get(key, 0) <= rv:
+                    values.pop(key)
+                    versions[key] = rv
+        for key, value in incoming.items():
+            seen = versions.get(key, -1)
+            if rv > seen or (not partial and rv == seen):
+                values[key] = value
+                versions[key] = rv
+        row[section] = values
+    return DeviceRecord(
+        old.revision if partial else rv,
+        row,
+        versions,
+        old.removed_at,
+        partial and old.uncertain,
+    )
+
+
+def _advance(kind, old, item, full, partial):
+    """Resolve one independent collection revision, including equal-cut conflicts."""
+    delete = type(item) is int
+    rv = item if delete else item["rv"]
+    if rv < old.revision:
+        return old
+    if rv == old.revision and (not partial or old.row is None):
+        if not old.row or kind == "mv":
+            return old
+        if delete:
+            if not full or max(old.versions.values(), default=-1) > rv:
+                return old
+            conflict = True
+        elif kind == "md" and _origin(old.row) != _origin(item):
+            conflict = True
+        elif full and old.uncertain:
+            conflict = (
+                any(old.row.get(k, {}) != item.get(k, {}) for k in ("st", "tx"))
+                if kind == "se"
+                else old.row != item
+            )
+        else:
+            return old
+        return replace(old, uncertain=conflict) if conflict != old.uncertain else old
+    if not delete:
+        return _merge(old, item, partial) if kind == "se" else DeviceRecord(rv, item)
+    newer = {k: v for k, v in old.versions.items() if v > rv}
+    retained = None
+    if newer:
+        retained = old.row.copy()
+        for section in ("st", "tx"):
+            retained[section] = {
+                k: v for k, v in _mapping(retained.get(section)).items() if k in newer
+            }
+    return DeviceRecord(rv, retained, newer, rv)
+
+
+def _metadata(row):
+    data = {
+        "id": row["id"],
+        "rv": row["rv"],
+        "enabled": row.get("en") is True,
+        "visibility": "visible" if row.get("vis") == 1 else "hidden",
+    }
+    for k, name in (("nm", "name"), ("nk", "name_key"), ("ns", "name_suffix")):
+        if isinstance(row.get(k), str):
+            data[name] = row[k]
+    if names := display_names(row.get("dn")):
+        data["display_names"] = names
+    return data
+
+
+def _device(row):
+    source = _mapping(row.get("src"))
+    return {
+        **_metadata(row),
+        "members": row["mb"] if isinstance(row.get("mb"), list) else [],
+        "source": {
+            "owner": source.get("ow"),
+            "provider_id": source.get("pv"),
+            "provider": source.get("pv"),
+            "instance_id": source.get("iid"),
+            "native_key": source.get("nid"),
+            "manufacturer": source.get("mf"),
+            "model": source.get("mdl"),
+        },
+    }
+
+
+def _descriptor(row, key, raw):
+    """Reject invalid event and light declarations before optional fields are sanitized."""
+    if row.get("tp") == 5 and key == "17":
+        ev = raw.get("ev", [])
+        if (
+            type(row.get("cls", 0)) is not int
+            or type(raw.get("ed", 0)) is not int
+            or not isinstance(ev, list)
+            or any(type(v) is not int for v in ev)
+            or len(ev) != len(set(ev))
+        ):
+            return None
+    if row.get("tp") == 3 and key in ("32", "33", "72"):
+        # The input contract must inspect the unsanitized declaration.
+        return copy.deepcopy(raw)
+    result = {"vt": 0}
+    for k, v in raw.items():
+        if (
+            k in ("vt", "ac", "ed", "pr", "ml", "sc")
+            and type(v) is int
+            or k in ("mn", "mx", "st")
+            and _number(v)
+            or k == "un"
+            and isinstance(v, str)
+        ):
+            result[k] = v
+        elif k in ("ev", "fv") and isinstance(v, list):
+            result[k] = [item for item in v if type(item) is int]
+    return result
+
+
+def _define(resource, row, prior):
+    """Names can change without replacing a stable descriptor or its write authority."""
+    caps = _mapping(row.get("cp"))
+    metadata = _metadata(row)
+    metadata.update(
+        device_id=row.get("did", ""),
+        tp=row.get("tp"),
+        cls=row.get("cls"),
+        statistics=_mapping(row.get("stat")),
+    )
+    if prior and all(_equal(row.get(k), prior.get(k)) for k in ("tp", "cls", "cp")):
+        metadata.update(cp=resource.metadata["cp"], co=resource.overrides)
+        resource.metadata = metadata
+        if all(_equal(row.get(k), prior.get(k)) for k in ("nk", "en", "vis")):
+            return
+        inputs = None
+    else:
+        fields, writes, readable = {}, {}, set()
+        for key, value in caps.items():
+            if not isinstance(value, dict):
+                continue
+            if type(value.get("ac")) is int and value["ac"] & 1:
+                readable.add(key)
+            if (field := _descriptor(row, key, value)) is not None:
+                fields[key] = field
+        metadata.update(
+            cp=[
+                int(k)
+                for k in caps
+                if isinstance(k, str) and re.fullmatch("[0-9]{1,9}", k)
+            ],
+            co=fields,
+        )
+        resource.metadata = metadata
+        inputs = input_capabilities(resource)
+        if resource.entity_type == 3:
+            for key in ("32", "33", "72"):
+                if int(key) not in inputs:
+                    fields.pop(key, None)
+        for key, field in fields.items():
+            if field.get("ac", 0) & 2:
+                old = resource.writes.get(key)
+                writes[key] = old if old == field else copy.deepcopy(field)
+        retired = resource.readable - readable
+        levels = (
+            resource.light_levels(fields.get("31", {})) if row.get("tp") == 3 else ()
+        )
+        if "31" in resource.readable and resource.levels != levels:
+            retired = retired | {"31"}
+        if retired:
+            resource.revoked = resource.revoked | dict.fromkeys(retired, row["rv"])
+        resource.levels = levels
+        resource.writes = writes
+        resource.readable = frozenset(readable.intersection(fields))
+        resource.unreadable = frozenset(
+            (caps.keys() | resource.revoked.keys()) - readable
+        )
+    resource.projections = tuple(projections(resource, inputs))
+
+
+def _equal(a, b):
+    """Compare declarations without treating True, 1 and 1.0 as identical."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_equal(v, b[k]) for k, v in a.items())
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_equal(x, y) for x, y in zip(a, b, strict=True))
+    return a == b
+
+
+def _state(resource, row):
+    """Project supported readable values without exposing unknown wire extensions."""
+    readable = resource.readable
+    values = {k: v for k, v in _mapping(row.get("st")).items() if k in readable}
+    text = {k: v for k, v in _mapping(row.get("tx")).items() if k in readable}
+    kind = resource.entity_type
+    result = {}
+    if kind == 7:
+        result["input"] = values | text
+    elif kind in (3, 8):
+        keys = ("13",) if kind == 8 else ("32", "33", "54", "72")
+        if controls := {k: values[k] for k in keys if k in values}:
+            result["input"] = controls
+    for cap in values.keys() & _STATE_KEYS.keys():
+        value = values[cap]
+        expected = _STATE_TYPES.get(cap, 2)
+        if resource.overrides[cap].get("vt", expected) != expected:
+            continue
+        if cap == "1":
+            if kind != 5 and type(value) in (int, bool) and value in (0, 1):
+                result["v"] = bool(value)
+        elif _number(value):
+            result[_STATE_KEYS[cap]] = value
+    if kind == 5 and type(values.get("17")) is int:
+        result["v"] = values["17"]
+    if kind == 9 and "pos" in result:
+        result["v"] = result["pos"]
+    if kind in (1, 2, 7):
+        readable = readable.intersection(map(str, resource.capabilities))
+        if kind == 1:
+            # Select the declared status even when it is missing or unreadable.
+            primary = "11" if resource.entity_class == 7 else "21"
+            if int(primary) in resource.capabilities:
+                result.pop("v", None)
+                if resource.overrides.get(primary, {}).get("vt") != 1:
+                    return result
+                readable = readable.intersection({primary})
+            elif readable <= {"20", "24"}:
+                # A fault code or timestamp alone cannot stand in for a status.
+                return result
+        if len(readable) != 1:
+            return result
+        (cap,) = readable
+        value = text.get(cap, values.get(cap))
+        vt = resource.overrides[cap].get("vt")
+        if vt == 1 and type(value) in (int, bool) and value in (0, 1):
+            result["v"] = bool(value)
+        elif vt in range(2, 9) and _number(value) or vt == 9 and isinstance(value, str):
+            result["v"] = value
+    return result
+
+
+def _observe(resource, record, sample):
+    """Keep actual climate reports distinct from presentation-only invalidation."""
+    previous = resource.state
+    resource.observation = record
+    if not record.row:
+        resource.state = {}
+        resource.last_heat_on_revision = 0
+        return
+    state = resource.state = _state(resource, record.row)
+    if resource.entity_type != 8:
+        return
+    versions = record.versions
+    power, mode, action = (versions.get(k, 0) for k in ("1", "5", "12"))
+    boiler = resource.entity_class == 1
+    if boiler:
+        if state.get("v") is True:
+            resource.last_heat_on_revision = power
+        if state.get("m") == 6 and resource.last_heat_on_revision > mode:
+            state.pop("m")
+    if "a" not in state or action >= resource.state_revision:
+        return
+    if sample and sample["rv"] == action and "12" in _mapping(sample.get("st")):
+        previous = _state(resource, sample)
+    changed = any(
+        versions.get(k, 0) > action and state.get(name) != previous.get(name)
+        for k, name in (("3", "tt"), ("4", "ct"))
+    )
+    heating = boiler and all(
+        s.get("v") is True and s.get("m") == 1 and s.get("a") == 1
+        for s in (state, previous)
+    )
+    if (
+        boiler
+        and (changed or previous.get("a") != state["a"])
+        or action < max(power, mode)
+        and not heating
+    ):
+        state.pop("a")
+
+
+def _entrances(views, records, entities):
+    """Only unambiguous timers on the same device inherit an entrance label."""
+    contexts = {}
+    for ident in views:
+        view = records["mv", ident].row
+        label = _ENTRANCES[view["nk"]]
+        members = view.get("mb")
+        ref = _mapping(_mapping(view.get("dsp")).get("sec"))
+        key, cap = ref.get("eid"), ref.get("cp")
+        if type(cap) is not int or cap != 26 or not isinstance(members, list):
+            continue
+        ids = {m["eid"] for m in members if _identifier(_mapping(m).get("eid"))}
+        if len(ids) != len(members) or not _identifier(key) or key not in ids:
+            continue
+        anchor = entities.get(key)
+        if not anchor or not interphone_modes(anchor):
+            continue
+        parent = anchor.device_id
+        if not parent or not records.get(("md", parent), _EMPTY).row:
+            continue
+        group = [r for i in ids if (r := entities.get(i))]
+        if _MODE_KEYS.get(anchor.metadata.get("name_key")) != label or any(
+            _MODE_KEYS.get(r.metadata.get("name_key"), label) != label for r in group
+        ):
+            continue
+        for r in group:
+            if (
+                r.device_id == parent
+                and r.entity_type == 7
+                and r.entity_class == 0
+                and r.metadata.get("name_key") in INTERPHONE_TIME_KEYS
+            ):
+                contexts.setdefault(r.entity_id, set()).add(label)
+    return {k: next(iter(v)) for k, v in contexts.items() if len(v) == 1}
+
+
+def _retained_state(record, resource, prior, fresh, clear):
+    """Clear stale observations while retaining newer versions and unknown fields."""
+    row = record.row
+    if clear:
+        row = dict(row, st=fresh.get("st", {}), tx=fresh.get("tx", {}))
+    blocked = resource.unreadable
+    if (
+        prior
+        and prior.revoked.get("31") != resource.revoked.get("31")
+        and not (fresh and record.versions.get("31") == fresh["rv"])
+    ):
+        blocked = blocked | {"31"}
+    if blocked:
+        for section in ("st", "tx"):
+            fields = _mapping(row.get(section))
+            if not blocked.isdisjoint(fields):
+                keep = {k: v for k, v in fields.items() if k not in blocked}
+                row = {**row, section: keep}
+    return record if row is record.row else replace(record, row=row)
 
 
 class DeviceSyncReceiver:
-    """Assemble transfers with a fresh baseline on reconnect.
+    """Assemble pages and commit sparse changes to the record store and HA together."""
 
-    Support full and delta transfers. Retain unknown application data in raw
-    records. Enforce transfer integrity and local buffer limits; the display
-    layer consumes only supported values.
-    """
-
-    def __init__(self, model: WorltyModel) -> None:
-        """Initialize the model, transfer assembly, and revision tracking state."""
+    def __init__(self, model: WorltyModel):
+        """Start with no accepted epoch. Only a complete baseline may replace HA state."""
         self.model = model
-        self.epoch: str | None = None
-        self.rows: dict[str, dict[str, dict[str, Any]]] = {
-            key: {} for key in _COLLECTIONS
-        }
-        self.fences: dict[str, dict[str, int]] = {key: {} for key in _COLLECTIONS}
-        self.cap_fences: dict[str, dict[str, int]] = {}
-        self._transfer: dict[str, Any] | None = None
-        self._record_count = 0
-        self._raw_bytes = 0
-        self._history_bytes = 0
+        self.epoch = None
+        self._views = set()
+        self._entrances = {}
+        self._retained_bytes = 0
+        self.abort()
 
-    def abort(self) -> None:
-        """Discard the pending transfer while retaining the last committed state."""
+    def abort(self):
+        """Keep committed data when a transfer or its owning session ends."""
         self._transfer = None
+        self._deferred_pages = []
+        self._deferred_bytes = 0
 
-    def accept(self, page: dict[str, Any]) -> WorltyModelChange | None:
-        """Collect raw rows and update the model only after a complete transfer."""
+    def defer_subscription(self, page):
+        """Retain an owned subscription page within the recovery budget."""
+        size = self._page_size(page)
+        if (
+            len(self._deferred_pages) >= _MAX_RECORDS
+            or self._deferred_bytes + size > _MAX_BUFFER_BYTES
+        ):
+            raise ValueError("Device transfer exceeds local byte capacity")
+        self._deferred_pages.append((copy.deepcopy(page), size))
+        self._deferred_bytes += size
+
+    def pages(self, page, query):
+        """Drain subscription traffic only behind a complete query."""
+        yield page, None
+        if query and page["fin"]:
+            pending, self._deferred_pages = self._deferred_pages, []
+            self._deferred_bytes = 0
+            yield from pending
+
+    def accept(self, page, *, queued_size=None):
+        """Validate and index each wire row exactly once before publishing."""
         try:
-            self._page_shape(page)
-            identity = tuple(
-                copy.deepcopy(page[key])
-                for key in ("ep", "sid", "sm", "tc", "sc", "rev")
-            )
+            size = self._page_size(page) if queued_size is None else queued_size
+            identity = tuple(page[k] for k in ("ep", "sid", "sm", "tc", "sc", "rev"))
             if self._transfer is None:
                 if page["sm"] != 1 and page["ep"] != self.epoch:
                     raise ValueError("Device epoch requires a full baseline")
-                self._transfer = {
-                    "identity": identity,
-                    "rows": {key: {} for key in _COLLECTIONS},
-                    "removed": {key: {} for key in _COLLECTIONS},
-                    "next": set(),
-                    "bytes": 0,
-                }
-            transfer = self._transfer
-            if identity != transfer["identity"]:
-                raise ValueError("Device transfer identity changed before completion")
-            transfer["bytes"] += len(
-                json.dumps(page, ensure_ascii=False, allow_nan=False).encode(
-                    "utf-8", errors="surrogatepass"
+                self._transfer = (
+                    copy.deepcopy(identity),
+                    {},
+                    dict.fromkeys(_COLLECTIONS, 0),
+                    set(),
                 )
-            )
-            # This consumer memory budget is independent of firmware schema versions.
-            if transfer["bytes"] > _MAX_BUFFER_BYTES:
+                self._received_bytes = 0
+            expected, changes, counts, cursors = self._transfer
+            if identity != expected:
+                raise ValueError("Device transfer identity changed before completion")
+            self._received_bytes += size
+            if self._received_bytes > _MAX_BUFFER_BYTES:
                 raise ValueError("Device transfer exceeds local byte capacity")
-            if page["sm"] == 2 and page.get("bep") != page["ep"]:
-                raise ValueError("Delta base epoch mismatch")
-            if page["tc"] != sum(page["sc"][key] for key in _COLLECTIONS) or page[
-                "cnt"
-            ] != sum(page["pc"][key] for key in _COLLECTIONS):
-                raise ValueError("Device transfer count mismatch")
-            for key, (section, collection) in _COLLECTIONS.items():
-                upserts = page[section][collection]
-                removed = page.get("rm", {}).get(key, [])
-                if not isinstance(upserts, list) or not isinstance(removed, list):
+            for kind, (section, field) in _COLLECTIONS.items():
+                items = page[section][field]
+                removed = page.get("rm", {}).get(kind, [])
+                if not isinstance(items, list) or not isinstance(removed, list):
                     raise ValueError("Device collection must be an array")
-                if page["pc"][key] != len(upserts) + len(removed):
+                if len(items) + len(removed) != page["pc"][kind]:
                     raise ValueError("Device page collection count mismatch")
-                for rows, target in ((upserts, "rows"), (removed, "removed")):
-                    for row in rows:
-                        self._row_shape(row)
-                        if (
-                            row["id"] in transfer["rows"][key]
-                            or row["id"] in transfer["removed"][key]
-                        ):
-                            raise ValueError("Device transfer repeated a collection ID")
-                        transfer[target][key][row["id"]] = copy.deepcopy(row)
-                if (
-                    len(transfer["rows"][key]) + len(transfer["removed"][key])
-                    > page["sc"][key]
-                ):
+                counts[kind] += page["pc"][kind]
+                if counts[kind] > page["sc"][kind]:
                     raise ValueError("Device transfer exceeds declared membership")
+                for delete, batch in ((False, items), (True, removed)):
+                    for row in batch:
+                        if (
+                            not isinstance(row, dict)
+                            or not _identifier(row.get("id"))
+                            or type(row.get("rv")) is not int
+                            or row["rv"] < 0
+                        ):
+                            raise ValueError(
+                                "Device record identity/revision is invalid"
+                            )
+                        key = kind, row["id"]
+                        if key in changes:
+                            raise ValueError("Device transfer repeated a collection ID")
+                        if delete:
+                            changes[key] = row["rv"]
+                        elif queued_size is not None or (
+                            page["fin"]
+                            and self.epoch == page["ep"]
+                            and row["rv"]
+                            <= self.model.records.get(key, _EMPTY).revision
+                        ):
+                            # Same or older subscription rows can only compare with retained data.
+                            changes[key] = row
+                        else:
+                            changes[key] = copy.deepcopy(row)
             if not page["fin"]:
                 cursor = page.get("nc")
-                if (
-                    type(cursor) not in (str, int)
-                    or not cursor
-                    or cursor in transfer["next"]
-                ):
+                if type(cursor) not in (str, int) or not cursor or cursor in cursors:
                     raise ValueError("Device cursor is missing or repeated")
-                transfer["next"].add(cursor)
+                cursors.add(cursor)
                 return None
-            if any(
-                len(transfer["rows"][key]) + len(transfer["removed"][key])
-                != page["sc"][key]
-                for key in _COLLECTIONS
-            ):
+            if any(n != page["sc"][k] for k, n in counts.items()):
                 raise ValueError("Incomplete Device membership")
-            change = self._apply(transfer["rows"], transfer["removed"], page=page)
-            self.abort()
-            return change
+            self._transfer = None
+            return self._commit(changes, page)
         except (KeyError, TypeError, ValueError, OverflowError) as err:
             self.abort()
             raise ValueError("Invalid or incomplete Device transfer") from err
 
     @staticmethod
-    def _row_shape(row: Any) -> None:
-        """Validate a record's identity and revision before staging it."""
-        if (
-            not isinstance(row, dict)
-            or not isinstance(row.get("id"), str)
-            or not row["id"]
-            or len(row["id"]) > 128
-            or type(row.get("rv")) is not int
-            or row["rv"] < 0
-        ):
-            raise ValueError("Device record identity/revision is invalid")
-
-    @staticmethod
-    def _page_shape(page: Any) -> None:
-        """Validate transfer headers and collection counters."""
+    def _page_size(page):
         if not isinstance(page, dict) or type(page.get("fin")) is not bool:
             raise ValueError("Device transfer completion is invalid")
         if type(page.get("sm")) is not int or page["sm"] not in (1, 2):
             raise ValueError("Device transfer operation is not understood")
-        for key in ("ep", "sid"):
-            if (
-                not isinstance(page.get(key), str)
-                or not page[key]
-                or len(page[key]) > 128
-            ):
-                raise ValueError("Device transfer identity is invalid")
-        for key in ("tc", "cnt"):
-            if type(page.get(key)) is not int or not 0 <= page[key] <= _MAX_RECORDS:
-                raise ValueError("Device transfer exceeds local record capacity")
-        for key in ("sc", "pc", "rev"):
-            values = page.get(key)
-            if not isinstance(values, dict) or any(
-                type(values.get(name)) is not int or values[name] < 0
-                for name in _COLLECTIONS
-            ):
-                raise ValueError("Device transfer collection counters are invalid")
+        if not _identifier(page.get("ep")) or not _identifier(page.get("sid")):
+            raise ValueError("Device transfer identity is invalid")
+        if page["sm"] == 2 and page.get("bep") != page["ep"]:
+            raise ValueError("Delta base epoch mismatch")
         if not isinstance(page.get("rm", {}), dict):
             raise ValueError("Device removal collection is invalid")
-
-    @staticmethod
-    def _merged_state(previous, row, fences, *, full):
-        """Merge state fields while preserving newer capability revisions."""
-        revision = row["rv"]
-        result = dict(previous or {"id": row["id"], "rv": 0, "ts": 0})
-        result.update(
-            {
-                key: value
-                for key, value in row.items()
-                if key not in {"st", "tx", "rv", "ts"}
-            }
-        )
-        fences = dict(fences)
-        for section in ("st", "tx"):
-            current = (
-                dict(result.get(section, {}))
-                if isinstance(result.get(section, {}), dict)
-                else {}
-            )
-            incoming = row.get(section, {})
-            # Preserve future-format values as raw data rather than merging them as
-            # mappings.
-            if not isinstance(incoming, dict):
-                # An opaque older section must not erase newer capability values.
-                # Retain those values with their original capability revision fences.
-                newer = {
-                    cap: value
-                    for cap, value in current.items()
-                    if fences.get(cap, 0) > revision
-                }
-                result[section] = newer if newer else incoming
+        for key, total in (("sc", "tc"), ("pc", "cnt"), ("rev", None)):
+            values = _mapping(page.get(key))
+            if any(
+                type(values.get(k)) is not int or values[k] < 0 for k in _COLLECTIONS
+            ):
+                raise ValueError("Device transfer collection counters are invalid")
+            if total is None:
                 continue
-            if full:
-                for cap in set(current) - set(incoming):
-                    if fences.get(cap, 0) <= revision:
-                        current.pop(cap, None)
-                        fences[cap] = revision
-            for cap, value in incoming.items():
-                if revision >= fences.get(cap, 0):
-                    current[cap] = value
-                    fences[cap] = revision
-            result[section] = current
-        if full:
-            result["rv"] = revision
-        old_ts, new_ts = result.get("ts", 0), row.get("ts", 0)
-        result["ts"] = max(
-            old_ts if type(old_ts) is int else 0, new_ts if type(new_ts) is int else 0
-        )
-        return result, fences
+            if type(page.get(total)) is not int or not 0 <= page[total] <= _MAX_RECORDS:
+                raise ValueError("Device transfer exceeds local record capacity")
+            if page[total] != sum(values[k] for k in _COLLECTIONS):
+                raise ValueError("Device transfer count mismatch")
+        return _bytes(page)
 
-    def _apply(self, incoming, removed, *, page=None) -> WorltyModelChange:
-        """Prepare changed records and decode all display data before committing."""
+    def observe(self, epoch, row):
+        """Apply a correlated receipt without repeating transport validation."""
+        if epoch != self.epoch:
+            raise ValueError("Control result epoch changed")
+        if row["id"] not in self.model.entities:
+            return WorltyModelChange()
+        return self._commit({("se", row["id"]): copy.deepcopy(row)})
+
+    def _commit(self, changes, page=None):
+        """Resolve a complete transfer or a partial receipt, then publish atomically."""
+        model = self.model
         reset = page is not None and page["ep"] != self.epoch
-        old_rows = {key: {} for key in _COLLECTIONS} if reset else self.rows
-        old_fences = {key: {} for key in _COLLECTIONS} if reset else self.fences
-        old_caps = {} if reset else self.cap_fences
-        updates = {key: {} for key in _COLLECTIONS}
-        removals = {key: set() for key in _COLLECTIONS}
-        fence_updates = {key: {} for key in _COLLECTIONS}
-        cap_updates = {}
-        changed = {key: set() for key in _COLLECTIONS}
-        deleted = {key: set() for key in _COLLECTIONS}
-        for key in _COLLECTIONS:
-            absences = dict(removed[key])
-            if page is not None and page["sm"] == 1:
-                for ident, row in old_rows[key].items():
-                    if (
-                        ident not in incoming[key]
-                        and ident not in absences
-                        and row["rv"] <= page["rev"][key]
-                    ):
-                        absences[ident] = {"id": ident, "rv": page["rev"][key]}
-            for ident, row in absences.items():
-                revision = row["rv"]
-                if revision <= old_fences[key].get(ident, -1):
+        full = page is not None and page["sm"] == 1
+        base = WorltyModel() if reset else model
+        if full:
+            for key, record in base.records.items():
+                if record.row and key not in changes:
+                    changes[key] = page["rev"][key[0]]
+
+        pending, devices, entities = {}, {}, {}
+        affected, parents, events = set(), set(), set()
+        views = set() if reset else self._views
+        layout = reset
+        for key, item in changes.items():
+            kind, ident = key
+            old = base.records.get(key, _EMPTY)
+            new = _advance(kind, old, item, full, page is None)
+            if new is old:
+                continue
+            pending[key] = new
+            if kind == "mv":
+                relevant = (new.row or {}).get("nk") in _VIEW_KEYS
+                if not relevant and ident not in views:
                     continue
-                fence_updates[key][ident] = revision
-                deleted[key].add(ident)
-                caps = old_caps.get(ident, {}) if key == "se" else {}
-                retained = {cap: rv for cap, rv in caps.items() if rv > revision}
-                if retained:
-                    prior = old_rows[key][ident]
-                    value = dict(prior)
-                    for section in ("st", "tx"):
-                        fields = prior.get(section, {})
-                        value[section] = (
-                            {
-                                cap: item
-                                for cap, item in fields.items()
-                                if cap in retained
-                            }
-                            if isinstance(fields, dict)
-                            else {}
+                if views is self._views:
+                    views = views.copy()
+                layout = True
+                if relevant:
+                    views.add(ident)
+                else:
+                    views.remove(ident)
+            elif kind in ("md", "sd"):
+                parents.add(ident)
+                children = base.children.get(ident, ())
+                affected.update(children)
+                if kind == "md":
+                    devices[ident] = _device(new.row) if new.row else None
+                    if views and not layout and bool(old.row) != bool(new.row):
+                        layout = any(
+                            base.entities[i].metadata.get("name_key") in _MODE_KEYS
+                            for i in children
                         )
-                    updates[key][ident] = value
-                    cap_updates[ident] = retained
-                else:
-                    removals[key].add(ident)
-                    if key == "se":
-                        cap_updates[ident] = None
-            for ident, row in incoming[key].items():
-                revision = row["rv"]
-                if revision <= old_fences[key].get(ident, -1):
-                    continue
-                if key == "se":
-                    value, caps = self._merged_state(
-                        old_rows[key].get(ident),
-                        row,
-                        old_caps.get(ident, {}),
-                        full=page is not None,
+            else:
+                affected.add(ident)
+                if views and not layout and kind == "me":
+                    layout = any(
+                        (r or {}).get("nk") in _PHONE_KEYS for r in (old.row, new.row)
                     )
-                    updates[key][ident], cap_updates[ident] = value, caps
-                else:
-                    updates[key][ident] = row
-                if page is not None:
-                    fence_updates[key][ident] = revision
-                changed[key].add(ident)
+        if not pending and not reset:
+            return WorltyModelChange()
 
-        def read(key, ident):
-            """Read a staged row or its retained predecessor."""
-            if ident in removals[key]:
-                return None
-            return updates[key].get(ident, old_rows[key].get(ident))
+        records = pending if reset else ChainMap(pending, base.records)
+        for ident in affected:
+            key = "se", ident
+            old = base.records.get(key, _EMPTY)
+            state = pending.get(key, old)
+            prior = base.entities.get(ident)
+            meta = pending.get(("me", ident))
+            if meta and not meta.row:
+                if state.row:
+                    cutoff = max([state.revision, *state.versions.values()])
+                    pending[key] = DeviceRecord(cutoff, removed_at=cutoff)
+                entities[ident] = None
+                continue
+            if not prior and not meta:
+                continue
 
-        # Every removed row keeps a fence until the next epoch. Only new IDs
-        # increase the count of the union of rows and fences.
-        record_count = 0 if reset else self._record_count
-        raw_bytes = 0 if reset else self._raw_bytes
-        for key in _COLLECTIONS:
-            record_count += sum(
-                ident not in old_rows[key] and ident not in old_fences[key]
-                for ident in updates[key].keys() | fence_updates[key].keys()
+            r = entities[ident] = copy.copy(prior) if prior else WorltyResource(ident)
+            if meta:
+                _define(r, meta.row, base.records.get(("me", ident), _EMPTY).row)
+            parent = r.device_id if meta else prior.origin[0]
+            device_key = "md", parent
+            device = pending.get(device_key) or base.records.get(device_key, _EMPTY)
+            if meta or parent in devices:
+                # A delayed parent must still match the last known source.
+                missing = prior and parent and not device.row
+                native = prior.origin[-4:] if missing else _origin(device.row)
+                r.origin = r.identity(parent, native)
+            check = prior and (meta or parent in parents or state.uncertain)
+            if check and (
+                prior.origin != r.origin or not base.resource_available(r, records)
+            ):
+                r.control_identity = object()
+
+            clear = device.uncertain or (prior and prior.origin[-4:] != r.origin[-4:])
+            unchanged = (
+                prior and prior.overrides is r.overrides and state is r.observation
             )
-            for ident in set(updates[key]) | removals[key]:
-                if ident in old_rows[key]:
-                    raw_bytes -= _retained_size(old_rows[key][ident])
-                if ident in updates[key]:
-                    raw_bytes += _retained_size(updates[key][ident])
-        history_bytes = 0 if reset else self._history_bytes
-        for key in _COLLECTIONS:
-            for ident, revision in fence_updates[key].items():
-                if ident in old_fences[key]:
-                    history_bytes -= _retained_size((ident, old_fences[key][ident]))
-                history_bytes += _retained_size((ident, revision))
-        for ident, caps in cap_updates.items():
-            if ident in old_caps:
-                history_bytes -= _retained_size((ident, old_caps[ident]))
-            if caps is not None:
-                history_bytes += _retained_size((ident, caps))
-        if record_count > _MAX_RECORDS or raw_bytes + history_bytes > _MAX_BUFFER_BYTES:
+            if unchanged and not (clear and state.row):
+                continue
+            sample = _mapping(changes.get(key)) if state is not old else {}
+            if state.row:
+                # Only a complete state row can advance the record revision.
+                fresh = sample if state.revision > old.revision else {}
+                if device.uncertain:
+                    fresh = {}
+                if (
+                    not full
+                    and not clear
+                    and r.entity_type == 5
+                    and "17" in r.readable
+                    and "17" in _mapping(fresh.get("st"))
+                    and fresh["rv"] > old.versions.get("17", -1)
+                ):
+                    events.add(ident)
+                retained = _retained_state(state, r, prior, fresh, clear)
+                if retained is not state:
+                    pending[key] = state = retained
+            _observe(r, state, sample)
+
+        entrances = {} if reset else self._entrances
+        if layout and (views or entrances):
+            projected = ChainMap(entities, base.entities)
+            updated = _entrances(views, records, projected)
+            for ident in updated.keys() | entrances.keys():
+                r = projected.get(ident)
+                if not r or r.metadata.get("interphone_entrance") == updated.get(ident):
+                    continue
+                metadata = r.metadata.copy()
+                if ident in updated:
+                    metadata["interphone_entrance"] = updated[ident]
+                else:
+                    metadata.pop("interphone_entrance", None)
+                entities[ident] = replace(r, metadata=metadata)
+            entrances = updated
+
+        size = 0 if reset else self._retained_bytes
+        count = len(base.records)
+        for key, new in pending.items():
+            old = base.records.get(key)
+            count += old is None
+            size += _cost(key[1], new) - (_cost(key[1], old) if old else 0)
+        if size > _MAX_BUFFER_BYTES or count > _MAX_RECORDS:
             raise ValueError("Device records exceed local memory capacity")
 
-        if (
-            reset
-            or (page is not None and page["sm"] == 1)
-            or any(changed[key] or deleted[key] for key in ("me", "md", "mv", "sd"))
-        ):
-            prepared, change = self._prepare_projection(
-                read,
-                changed,
-                deleted,
-                reset,
-                cap_updates,
-                old_caps,
-                (set(old_rows["mv"]) - removals["mv"]) | set(updates["mv"]),
-            )
-        else:
-            # State revisions cannot change membership, platform or device ownership.
-            states = {}
-            self._prepare_entity_states(
-                states,
-                self.model.entities,
-                changed["se"] | deleted["se"],
-                read,
-                cap_updates,
-                old_caps,
-            )
-            prepared = {"entities": (states, set())}
-            change = WorltyModelChange(updated=frozenset(states))
-        # Do not invoke callbacks, await, or transform data between these commit steps.
+        # Keep the model object used by HA. A new epoch replaces all of its records.
+        catalog, removed = model.apply_catalog(entities, devices, reset)
+        base.records.update(pending)
+        model.records = base.records
+        self._retained_bytes = size
+        self._views, self._entrances = views, entrances
         if reset:
-            self.rows, self.fences, self.cap_fences = old_rows, old_fences, {}
-        for key in _COLLECTIONS:
-            for ident in removals[key]:
-                self.rows[key].pop(ident, None)
-            self.rows[key].update(updates[key])
-            self.fences[key].update(fence_updates[key])
-        for ident, caps in cap_updates.items():
-            if caps is None:
-                self.cap_fences.pop(ident, None)
-            else:
-                self.cap_fences[ident] = caps
-        self._record_count = record_count
-        self._raw_bytes = raw_bytes
-        self._history_bytes = history_bytes
-        if page is not None:
             self.epoch = page["ep"]
-        for name, (upserts, deleted_ids) in prepared.items():
-            target = {} if reset else getattr(self.model, name)
-            for ident in deleted_ids:
-                target.pop(ident, None)
-            target.update(upserts)
-            if reset:
-                setattr(self.model, name, target)
-        return change
-
-    def control_result(self, data: dict[str, Any]) -> WorltyModelChange:
-        """Validate same-epoch control results and update known entity state."""
-        if data.get("ep") != self.epoch:
-            raise ValueError("Control result epoch changed")
-        incoming = {key: {} for key in _COLLECTIONS}
-        values = data.get("st", {}).get("ent")
-        if not isinstance(values, list):
-            raise ValueError("Control result state is invalid")
-        for row in values:
-            self._row_shape(row)
-            if row["id"] in incoming["se"]:
-                raise ValueError("Control result repeats an Entity")
-            if row["id"] in self.rows["me"]:
-                incoming["se"][row["id"]] = copy.deepcopy(row)
-        return self._apply(incoming, {key: {} for key in _COLLECTIONS})
+        return WorltyModelChange(
+            catalog=frozenset(catalog),
+            all_ids=frozenset(entities.keys() | catalog),
+            updated_devices=frozenset(parents & model.devices.keys()),
+            removed_devices=frozenset(removed),
+            events=frozenset(events),
+        )
 
     @staticmethod
-    def _metadata(row):
-        """Project supported name and visibility fields from a raw row."""
-        item = {
-            "id": row["id"],
-            "rv": row["rv"],
-            "visibility": "visible" if row.get("vis") == 1 else "hidden",
-        }
-        for wire, semantic in (
-            ("nm", "name"),
-            ("nk", "name_key"),
-            ("ns", "name_suffix"),
+    def valid_control_row(row):
+        """Validate the shared receipt shape before any observation is applied."""
+        return (
+            isinstance(row, dict)
+            and type(row.get("rv")) is int
+            and row["rv"] > 0
+            and isinstance(row.get("st", {}), dict)
+            and isinstance(row.get("tx", {}), dict)
+        )
+
+    def control_observation(self, target, item, before, row):
+        """Validate the reported types and retain current samples, including companions."""
+        rv = row["rv"]
+        current = self.model.entities[target.entity_id]
+        old, latest = before.observation, current.observation
+        deleted = rv <= latest.removed_at
+        stale = False
+        clean = dict(row)
+        fallback = before.state_revision
+        state = row.get("st", {})
+        if (
+            target.entity_type == 8
+            and target.entity_class == 1
+            and state.get("1") == 1
+            and state.get("5") == 6
         ):
-            if isinstance(row.get(wire), str):
-                item[semantic] = row[wire]
-        if names := display_names(row.get("dn")):
-            item["display_names"] = names
-        item["enabled"] = row.get("en") is True
-        return item
-
-    @staticmethod
-    def _interphone_time_entrances(read, resource_at, view_ids):
-        """Resolve unambiguous time members through same-device mode anchors."""
-        entrances = {
-            "view.interphone.home": "home",
-            "view.interphone.apartment": "apartment",
-        }
-        contexts = {}
-        for view_id in view_ids:
-            view = read("mv", view_id)
-            if (
-                not isinstance(view, dict)
-                or not isinstance(view.get("nk"), str)
-                or view["nk"] not in entrances
-            ):
-                continue
-            entrance = entrances[view["nk"]]
-            members = view.get("mb")
-            display = view.get("dsp")
-            secondary = display.get("sec") if isinstance(display, dict) else None
-            if (
-                not isinstance(members, list)
-                or not isinstance(secondary, dict)
-                or type(secondary.get("cp")) is not int
-                or secondary["cp"] != 26
-                or not isinstance(secondary.get("eid"), str)
-            ):
-                continue
-            if any(
-                not isinstance(member, dict)
-                or not isinstance(member.get("eid"), str)
-                or not member["eid"]
-                for member in members
-            ):
-                continue
-            member_ids = {
-                member["eid"]
-                for member in members
-                if isinstance(member, dict) and isinstance(member.get("eid"), str)
-            }
-            if len(member_ids) != len(members):
-                continue
-            anchor = resource_at(secondary["eid"])
-            mode_key = f"entity.setting.interphone.{entrance}.mode"
-            if (
-                secondary["eid"] not in member_ids
-                or anchor is None
-                or anchor.metadata.get("name_key") != mode_key
-                or not interphone_modes(anchor)
-                or not anchor.device_id
-                or read("md", anchor.device_id) is None
-            ):
-                continue
-            members = [resource_at(ident) for ident in member_ids]
-            if any(
-                resource is not None
-                and resource.metadata.get("name_key")
-                in {
-                    "entity.setting.interphone.home.mode",
-                    "entity.setting.interphone.apartment.mode",
-                }
-                and resource.metadata["name_key"] != mode_key
-                for resource in members
-            ):
-                continue
-            for resource in members:
-                if (
-                    resource is not None
-                    and resource.device_id == anchor.device_id
-                    and resource.entity_type == 7
-                    and resource.entity_class == 0
-                    and resource.metadata.get("name_key") in INTERPHONE_TIME_KEYS
-                ):
-                    contexts.setdefault(resource.entity_id, set()).add(entrance)
-        return {
-            ident: next(iter(values))
-            for ident, values in contexts.items()
-            if len(values) == 1
-        }
-
-    def _prepare_entity_states(
-        self, staged, old_entities, affected, read, cap_updates, old_caps
-    ):
-        """Decode only affected states into new resource instances before commit."""
-        for ident in affected:
-            resource = staged.get(ident)
-            if resource is None and (previous := old_entities.get(ident)) is not None:
-                resource = replace(previous)
-            if resource is None:
-                continue
-            row = read("se", ident)
-            resource.state = {} if row is None else self._semantic_state(resource, row)
-            caps = cap_updates.get(ident, old_caps.get(ident, {})) or {}
-            resource.state_revision = (
-                0 if row is None else max([row["rv"], *caps.values()])
-            )
-            resource.state_timestamp_ms = 0 if row is None else row.get("ts", 0)
-            staged[ident] = resource
-
-    def _prepare_projection(
-        self, read, changed, deleted, reset, cap_updates, old_caps, view_ids
-    ):
-        """Prepare model changes before committing a complete transfer."""
-        names = ("entities", "devices", "device_availability")
-        prepared = {name: ({}, set()) for name in names}
-        old_entities = self.model.entities
-        old_projection = {
-            ident: (r.platform, r.visible and r.enabled)
-            for ident, r in old_entities.items()
-        }
-        old_devices = set(self.model.devices)
-        for key, name in (("me", "entities"), ("md", "devices")):
-            prepared[name][1].update(deleted[key])
-            for ident in changed[key]:
-                row = read(key, ident)
-                metadata = self._metadata(row)
-                if key == "me":
-                    resource = (
-                        replace(old_entities[ident])
-                        if not reset and ident in old_entities
-                        else WorltyResource(ident)
-                    )
-                    caps = row.get("cp") if isinstance(row.get("cp"), dict) else {}
-                    resource.metadata = {
-                        **metadata,
-                        "device_id": row.get("did", ""),
-                        "tp": row.get("tp"),
-                        "cls": row.get("cls"),
-                        "cp": [
-                            int(cap)
-                            for cap in caps
-                            if isinstance(cap, str)
-                            and cap.isascii()
-                            and cap.isdigit()
-                            and len(cap) < 10
-                        ],
-                        "co": {
-                            cap: self._descriptor(value)
-                            for cap, value in caps.items()
-                            if isinstance(value, dict)
-                        },
-                        "statistics": row.get("stat")
-                        if isinstance(row.get("stat"), dict)
-                        else {},
-                    }
-                    resource.metadata_revision = row["rv"]
-                    prepared[name][0][ident] = resource
-                elif key == "md":
-                    source = row.get("src") if isinstance(row.get("src"), dict) else {}
-                    prepared[name][0][ident] = {
-                        **metadata,
-                        "members": row.get("mb")
-                        if isinstance(row.get("mb"), list)
-                        else [],
-                        "source": {
-                            semantic: source.get(wire)
-                            for semantic, wire in (
-                                ("provider_id", "pv"),
-                                ("provider", "pv"),
-                                ("instance_id", "iid"),
-                                ("native_key", "nid"),
-                                ("manufacturer", "mf"),
-                                ("model", "mdl"),
-                            )
-                        },
-                    }
-        affected = changed["me"] | changed["se"] | deleted["se"]
-        self._prepare_entity_states(
-            prepared["entities"][0],
-            {} if reset else old_entities,
-            affected - deleted["me"],
-            read,
-            cap_updates,
-            old_caps,
-        )
-        for ident in changed["sd"] | deleted["sd"]:
-            row = read("sd", ident)
-            if row is None:
-                prepared["device_availability"][1].add(ident)
-            else:
-                av = row.get("av")
-                prepared["device_availability"][0][ident] = (
-                    {1: "unknown", 2: "online", 3: "degraded", 4: "unavailable"}.get(
-                        av, "unknown"
-                    )
-                    if type(av) is int
-                    else "unknown"
+            return None
+        for section, request in (("st", "cp"), ("tx", "tx")):
+            wanted = item.get(request, {})
+            values = row.get(section, {})
+            accepted = clean[section] = {}
+            for key in values.keys() | wanted.keys():
+                field = target.overrides.get(key, {})
+                vt = field.get("vt")
+                readable = key in target.readable and (vt == 9) == (section == "tx")
+                floor = old.versions.get(key, fallback) if readable else fallback
+                reject = (
+                    deleted
+                    or rv < floor
+                    or current.revoked.get(key) != before.revoked.get(key)
                 )
-        new_ids = (set() if reset else set(old_entities)) - prepared["entities"][
-            1
-        ] | set(prepared["entities"][0])
-
-        def resource_at(ident):
-            """Read the final resource projection without mutating its predecessor."""
-            if ident not in new_ids:
-                return None
-            return prepared["entities"][0].get(ident) or old_entities[ident]
-
-        if reset or any(changed[key] or deleted[key] for key in ("me", "md", "mv")):
-            entrances = self._interphone_time_entrances(read, resource_at, view_ids)
-            for ident in new_ids:
-                resource = resource_at(ident)
-                entrance = entrances.get(ident)
-                if resource.metadata.get("interphone_entrance") == entrance:
-                    continue
-                metadata = dict(resource.metadata)
-                metadata.pop("interphone_entrance", None)
-                if entrance is not None:
-                    metadata["interphone_entrance"] = entrance
-                prepared["entities"][0][ident] = replace(resource, metadata=metadata)
-                affected.add(ident)
-        new_projection = {}
-        changed_devices = changed["sd"] | deleted["sd"] | changed["md"] | deleted["md"]
-        affected = set(affected)
-        for ident in new_ids:
-            resource = prepared["entities"][0].get(ident) or old_entities[ident]
-            new_projection[ident] = (
-                resource.platform,
-                resource.visible and resource.enabled,
-            )
-            if resource.device_id in changed_devices:
-                affected.add(ident)
-        old_ids, shared = set(old_projection), set(old_projection) & new_ids
-
-        def projected(value):
-            """Check whether an enabled platform projection exists."""
-            return value[0] is not None and value[1]
-
-        added = {
-            ident for ident in new_ids - old_ids if projected(new_projection[ident])
-        }
-        activated = {
-            ident
-            for ident in shared
-            if not projected(old_projection[ident]) and projected(new_projection[ident])
-        }
-        deactivated = {
-            ident
-            for ident in shared
-            if projected(old_projection[ident]) and not projected(new_projection[ident])
-        }
-        retyped = {
-            ident
-            for ident in shared
-            if projected(old_projection[ident])
-            and projected(new_projection[ident])
-            and old_projection[ident][0] != new_projection[ident][0]
-        }
-        if reset:
-            affected.update(shared)
-        new_devices = (set() if reset else old_devices) - prepared["devices"][1] | set(
-            prepared["devices"][0]
-        )
-        # A late Device row can complete a move received in an earlier delta.
-        arrived_parents = new_devices - old_devices
-        reparented = {
-            ident
-            for ident in shared & affected
-            if (resource := resource_at(ident)).device_id
-            and (
-                resource.device_id != old_entities[ident].device_id
-                or resource.device_id in arrived_parents
-            )
-        }
-        return prepared, WorltyModelChange(
-            added=frozenset(added),
-            removed=frozenset(old_ids - new_ids),
-            activated=frozenset(activated),
-            deactivated=frozenset(deactivated),
-            retyped=frozenset(retyped),
-            updated=frozenset(
-                affected & new_ids - added - activated - deactivated - retyped
-            ),
-            updated_devices=frozenset(changed_devices & new_devices),
-            removed_devices=frozenset(old_devices - new_devices),
-            reparented=frozenset(reparented),
-            updated_inputs=frozenset(
-                ident
-                for ident in changed["me"] & new_ids
-                if resource_at(ident).entity_type == 7
-            ),
-        )
-
-    @staticmethod
-    def _descriptor(value):
-        """Retain supported capability descriptor fields."""
-        result = {"vt": 0}
-        for key in ("vt", "ac", "ed", "pr", "ml"):
-            if type(value.get(key)) is int:
-                result[key] = value[key]
-        for key in ("mn", "mx", "st"):
-            if _number(value.get(key)):
-                result[key] = value[key]
-        if isinstance(value.get("ev"), list):
-            result["ev"] = [item for item in value["ev"] if type(item) is int]
-        if isinstance(value.get("fv"), list):
-            result["fv"] = [item for item in value["fv"] if type(item) is int]
-        if isinstance(value.get("un"), str):
-            result["un"] = value["un"]
-        if type(value.get("sc")) is int:
-            result["sc"] = value["sc"]
-        return result
-
-    @staticmethod
-    def _semantic_state(resource, row: dict[str, Any]) -> dict[str, Any]:
-        """Decode supported capability values without changing raw state."""
-        values = row.get("st") if isinstance(row.get("st"), dict) else {}
-        text = row.get("tx") if isinstance(row.get("tx"), dict) else {}
-        result = {}
-        if resource.entity_type == 7:
-            result["input"] = {**values, **text}
-        for cap, key in _STATE_KEYS.items():
-            value = values.get(cap)
-            descriptor = resource.overrides.get(cap, {})
-            expected_type = (
-                1
-                if cap == "1"
-                else 3
-                if cap in {"5", "6", "12", "14", "15", "30"}
-                else 2
-            )
-            if descriptor.get("vt", expected_type) != expected_type:
-                continue
-            if cap == "1":
-                if type(value) in (int, bool) and value in (0, 1):
-                    result[key] = bool(value)
-            elif _number(value):
-                result[key] = value
-        if resource.entity_type in {1, 2, 5, 7}:
-            readable = [
-                str(cap)
-                for cap in resource.capabilities
-                if type(resource.overrides.get(str(cap), {}).get("ac")) is int
-                and resource.overrides[str(cap)]["ac"] & 1
-            ]
-            if len(readable) == 1:
-                cap = readable[0]
-                value = text.get(cap, values.get(cap))
-                vt = resource.overrides[cap].get("vt")
-                if vt == 1 and type(value) in (int, bool) and value in (0, 1):
-                    result["v"] = bool(value)
-                elif (
-                    vt in (2, 3, 4, 5, 6, 7, 8)
-                    and _number(value)
-                    or vt == 9
-                    and isinstance(value, str)
-                ):
-                    result["v"] = value
-        if resource.entity_type == 9 and "pos" in result:
-            result["v"] = result["pos"]
-        return result
+                if key in values:
+                    value = values[key]
+                    if section == "tx":
+                        valid = isinstance(value, str) and field.get("vt", 9) == 9
+                    elif vt == 1:
+                        valid = type(value) is int and value in (0, 1)
+                    elif vt == 9:
+                        return None
+                    elif vt in range(3, 9) or key in ("31", "32", "54"):
+                        valid = type(value) is int and _number(value)
+                    else:
+                        valid = _number(value)
+                    if not valid or (
+                        section == "st"
+                        and key == "32"
+                        and not 0 <= value <= field.get("mx", 100)
+                    ):
+                        return None
+                    if readable:
+                        for record in (old, latest):
+                            actual = (record.row or {}).get(section)
+                            if (
+                                rv == record.versions.get(key)
+                                and isinstance(actual, dict)
+                                and actual.get(key) != value
+                            ):
+                                reject = True
+                        if not reject:
+                            accepted[key] = value
+                if reject and key in wanted:
+                    stale = True
+        return (clean if clean["st"] or clean["tx"] else None), stale
 
     def control_cp(self, resource, state: dict[str, Any]) -> dict[str, int | float]:
         """Validate state keys and values and map them to WDP capability IDs."""
-        if not state or any(key not in _CONTROL_KEYS for key in state):
+        if not state or not state.keys() <= _CONTROL_KEYS.keys():
             raise ValueError("Unsupported or empty control")
+        if resource.is_gas_valve and state != {"v": False}:
+            raise ValueError("Gas valves support closing only")
         result = {}
         for key, value in state.items():
             cap = _CONTROL_KEYS[key]
             if key == "v":
                 if not isinstance(value, bool):
                     raise ValueError("Power must be boolean")
+                if not resource.supports_power(value):
+                    raise ValueError("Requested power direction is not writable")
                 value = int(value)
-            if not _number(value):
+            elif not _number(value):
                 raise ValueError("Control value must be finite numeric")
-            if key == "br_level" and not isinstance(value, int):
-                raise ValueError("Brightness level must be an integer")
-            if key == "swing":
-                descriptor = resource.overrides.get(cap, {})
-                known = {item["value"] for item in CAPABILITY_BY_ID[30]["values"]}
-                if (
-                    type(value) is not int
-                    or value not in known
-                    or 30 not in resource.capabilities
-                    or descriptor.get("vt") != 3
-                    or not descriptor.get("ac", 0) & 2
-                    or value not in descriptor.get("ev", [])
+            if key in {"br_level", "color_temperature"} and type(value) is not int:
+                raise ValueError("Light level and color temperature must be integers")
+            if key == "color_temperature" and (resource.entity_type != 3 or value <= 0):
+                raise ValueError("Color temperature must be positive Kelvin on a light")
+            descriptor = resource.overrides.get(cap, {})
+            choices = descriptor.get("ev")
+            if key != "v":
+                if not resource.writable(int(cap)):
+                    raise ValueError(f"Capability {cap} is not writable")
+                if choices is not None and value not in choices:
+                    raise ValueError(f"Unsupported value for capability {cap}")
+            if key in _ACTIONS and (
+                type(value) is not int
+                or descriptor.get("vt") != 3
+                or choices is None
+                or value not in _ACTIONS[key]
+            ):
+                raise ValueError(f"Unsupported action for capability {cap}")
+            minimum, maximum = descriptor.get("mn"), descriptor.get("mx")
+            if (minimum is not None and value < minimum) or (
+                maximum is not None and value > maximum
+            ):
+                raise ValueError(f"Value out of range for capability {cap}")
+            step = descriptor.get("st")
+            if descriptor.get("vt") == 2 and minimum is not None and step and step > 0:
+                increments = (value - minimum) / step
+                if not math.isclose(
+                    increments, round(increments), rel_tol=0, abs_tol=1e-6
                 ):
-                    raise ValueError("Unsupported swing mode")
+                    raise ValueError(
+                        f"Value does not match the step for capability {cap}"
+                    )
             result[cap] = value
+        if resource.entity_type == 6 and result.get("1") == 1 and result.get("14") == 2:
+            # An explicit AUTO request leaves the speed to the hub. Validate
+            # all supplied fields first, then exclude manual speed from the goal.
+            if result.get("15") in (1, 2, 3, 5, 7):
+                result.pop("15")
+            if result.get("58", 0) > 0:
+                result.pop("58")
         return result
